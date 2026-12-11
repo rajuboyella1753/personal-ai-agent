@@ -133,6 +133,21 @@ export const commands = {
     "https://www.wikipedia.org"
   ),
 
+  "open localhost 3000": website(
+    "Open localhost:3000 in browser",
+    "http://localhost:3000"
+  ),
+
+  "open localhost 5173": website(
+    "Open localhost:5173 in browser",
+    "http://localhost:5173"
+  ),
+
+  "open localhost 5000": website(
+    "Open localhost:5000 in browser",
+    "http://localhost:5000"
+  ),
+
   // ==========================================
   // WINDOWS APPLICATIONS
   // ==========================================
@@ -199,6 +214,12 @@ export const commands = {
     "services.msc"
   ),
 
+  "take screenshot": windowsApp(
+    "Open Windows Snipping Tool",
+    "explorer.exe",
+    ["ms-screenclip:"]
+  ),
+
   // ==========================================
   // DEVELOPMENT TOOLS
   // ==========================================
@@ -246,67 +267,37 @@ export const commands = {
   "open downloads": windowsApp(
     "Open Downloads folder",
     "explorer.exe",
-    [
-      path.join(
-        homeFolder,
-        "Downloads"
-      ),
-    ]
+    [path.join(homeFolder, "Downloads")]
   ),
 
   "open documents": windowsApp(
     "Open Documents folder",
     "explorer.exe",
-    [
-      path.join(
-        homeFolder,
-        "Documents"
-      ),
-    ]
+    [path.join(homeFolder, "Documents")]
   ),
 
   "open desktop": windowsApp(
     "Open Desktop folder",
     "explorer.exe",
-    [
-      path.join(
-        homeFolder,
-        "Desktop"
-      ),
-    ]
+    [path.join(homeFolder, "Desktop")]
   ),
 
   "open pictures": windowsApp(
     "Open Pictures folder",
     "explorer.exe",
-    [
-      path.join(
-        homeFolder,
-        "Pictures"
-      ),
-    ]
+    [path.join(homeFolder, "Pictures")]
   ),
 
   "open music": windowsApp(
     "Open Music folder",
     "explorer.exe",
-    [
-      path.join(
-        homeFolder,
-        "Music"
-      ),
-    ]
+    [path.join(homeFolder, "Music")]
   ),
 
   "open videos": windowsApp(
     "Open Videos folder",
     "explorer.exe",
-    [
-      path.join(
-        homeFolder,
-        "Videos"
-      ),
-    ]
+    [path.join(homeFolder, "Videos")]
   ),
 
   // ==========================================
@@ -357,6 +348,10 @@ export const commands = {
     "Go to home folder",
     "Set-Location $HOME; Get-Location"
   ),
+  "lhr": powershell(
+    "Check running ports, system issues and show suggestions",
+    `node "${path.join(import.meta.dirname, "health.js")}"`
+  ),
 
   "create folder": powershell(
     "Create a folder",
@@ -368,8 +363,13 @@ export const commands = {
     "New-Item -ItemType File"
   ),
 
+  "empty recycle bin": powershell(
+    "Empty the Windows Recycle Bin",
+    "Clear-RecycleBin -Force"
+  ),
+
   // ==========================================
-  // FILE READING
+  // FILE READING & CLIPBOARD
   // ==========================================
 
   "show package json": powershell(
@@ -395,6 +395,11 @@ export const commands = {
   "last 20 lines": powershell(
     "Show last 20 lines",
     "Get-Content -Tail 20"
+  ),
+
+  "show clipboard": powershell(
+    "Show current clipboard text",
+    "Get-Clipboard"
   ),
 
   // ==========================================
@@ -440,6 +445,16 @@ export const commands = {
     "Get-Process"
   ),
 
+  "kill node": powershell(
+    "Stop all running Node.js processes",
+    "Stop-Process -Name node -Force"
+  ),
+
+  "kill chrome": powershell(
+    "Stop all running Chrome processes",
+    "Stop-Process -Name chrome -Force"
+  ),
+
   // ==========================================
   // INTERNET / NETWORK
   // ==========================================
@@ -457,6 +472,11 @@ export const commands = {
   "show network": powershell(
     "Show complete network information",
     "ipconfig /all"
+  ),
+
+  "flush dns": powershell(
+    "Clear DNS resolver cache",
+    "ipconfig /flushdns"
   ),
 
   "show ip addresses": powershell(
@@ -504,8 +524,33 @@ export const commands = {
   ),
 
   // ==========================================
-  // COMPUTER INFORMATION
+  // LAPTOP HARDWARE & SYSTEM INFO
   // ==========================================
+
+  "battery": powershell(
+    "Show laptop battery percentage and status",
+    "Get-CimInstance Win32_Battery | Select-Object EstimatedChargeRemaining, BatteryStatus"
+  ),
+
+  "storage": powershell(
+    "Show free and used disk space",
+    "Get-PSDrive -PSProvider FileSystem"
+  ),
+
+  "mute volume": powershell(
+    "Toggle system volume mute",
+    "(New-Object -ComObject WScript.Shell).SendKeys([char]173)"
+  ),
+
+  "volume up": powershell(
+    "Increase system volume",
+    "(New-Object -ComObject WScript.Shell).SendKeys([char]175)"
+  ),
+
+  "volume down": powershell(
+    "Decrease system volume",
+    "(New-Object -ComObject WScript.Shell).SendKeys([char]174)"
+  ),
 
   "computer info": powershell(
     "Show computer information",
@@ -583,6 +628,11 @@ export const commands = {
   "git status": powershell(
     "Show Git status",
     "git status"
+  ),
+
+  "git diff": powershell(
+    "Show unstaged Git changes",
+    "git diff"
   ),
 
   "git log": powershell(
@@ -676,9 +726,15 @@ export const commands = {
     "Set CurrentUser execution policy to RemoteSigned",
     "Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned"
   ),
-    // ==========================================
+
+  // ==========================================
   // SYSTEM COMMANDS
   // ==========================================
+
+"show commands": powershell(
+    "List all available commands",
+    `node -e "import('${import.meta.url}').then(m => console.table(Object.fromEntries(Object.entries(m.commands).map(([k, v]) => [k, { Function: v.description }]))))"`
+  ),
 
   "clear": {
     description: "Clear the terminal screen",
@@ -724,8 +780,9 @@ export const commands = {
     description: "Cancel pending Windows shutdown",
     type: "system",
   },
+
   // ==========================================
-  // BROWSERS & AI TOOLS (NEW ADDITIONS)
+  // BROWSERS & AI TOOLS
   // ==========================================
 
   "open chrome": windowsApp(
@@ -749,7 +806,8 @@ export const commands = {
     "Open Anthropic Claude AI",
     "https://claude.ai"
   ),
- // ==========================================
+
+  // ==========================================
   // GIT SHELL
   // ==========================================
 
