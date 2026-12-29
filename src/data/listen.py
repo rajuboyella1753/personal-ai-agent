@@ -1,10 +1,10 @@
 # Offline listener (Vosk, Indian English). Prints each recognised command.
-import json, os, queue, sys, time
+import json, os, queue, sys, threading, time
 import tkinter as tk
 
 import sounddevice as sd
 import vosk
-from PIL import ImageTk
+from PIL import Image, ImageTk
 from vosk import KaldiRecognizer, Model, SetLogLevel
 
 from avatar import render
@@ -45,23 +45,29 @@ AWAKE_SECONDS = 30
 NEEDS_NAME = ("confirm", "cancel")  # always need the name
 
 table = {}  # what you say -> command
-for command in os.environ["VOICE_PHRASES"].split("|"):
+with open(os.environ["VOICE_PHRASE_FILE"], encoding="utf-8") as f:
+    wanted = json.load(f)
+for command in wanted["phrases"] + wanted["extra"]:
     say = spoken(command)
     missing = [w for w in say.split() if not known(w)]
     if missing:
-        print(f'cannot hear "{command}" (unknown: {", ".join(missing)})', file=sys.stderr)
+        if command in wanted["phrases"]:
+            print(f'cannot hear "{command}" (unknown: {", ".join(missing)})', file=sys.stderr)
         continue
-    if say != command:
+    if say != command and command in wanted["phrases"]:
         print(f'for "{command}" say "{say}"', file=sys.stderr)
-    table[say] = command
+    table.setdefault(say, command)
 
 WAKE_ALONE = [w for w in (WAKE, "oj") if all(map(known, w.split()))]
 grammar = WAKE_ALONE + list(table) + [f"{WAKE} {say}" for say in table] + ["[unk]"]
 awake_until = 0
+SEARCHES = os.environ.get("VOICE_SEARCHES", "").split("|")
+dictating = None   # the search command waiting for its words
+dictate_until = 0
 
 
 def handle(text):
-    global awake_until
+    global awake_until, dictating, dictate_until
     if text in WAKE_ALONE:
         text = WAKE
     named = text == WAKE or text.startswith(WAKE + " ")
@@ -79,61 +85,109 @@ def handle(text):
         show('Mundu "Manoj" anandi')
         return
     awake_until = time.time() + AWAKE_SECONDS
+    if command in SEARCHES:
+        dictating, dictate_until = command, time.time() + 12
+        rec.Reset()
+        free.Reset()
+        show("Em search cheyali? cheppandi")
+        print("say the words to search", file=sys.stderr, flush=True)
+        return
     print(command, flush=True)
     risky = command in os.environ.get("VOICE_RISKY", "").split("|")
     show('"Manoj confirm" cheppandi' if risky else command)
 
 
-# ---------- Manoj window ----------
-BG = "#0f172a"
+# ---------- Manoj icon ----------
+ICON = 80          # size in pixels; change to make it bigger or smaller
+CLEAR = "#010203"  # this colour is see-through on Windows
 root = tk.Tk()
 root.title("Manoj")
-root.configure(bg=BG)
+root.configure(bg=CLEAR)
+root.overrideredirect(True)  # no title bar or border
 root.attributes("-topmost", True)
-root.resizable(False, False)
-root.geometry(f"260x320+{root.winfo_screenwidth() - 290}+{root.winfo_screenheight() - 400}")
-canvas = tk.Canvas(root, width=260, height=230, bg=BG, highlightthickness=0)
-canvas.pack()
-picture = canvas.create_image(130, 115)
+if sys.platform == "win32":
+    root.attributes("-transparentcolor", CLEAR)
+root.geometry(f"190x130+{root.winfo_screenwidth() - 200}+{root.winfo_screenheight() - 190}")
+picture = tk.Label(root, bg=CLEAR, bd=0, cursor="hand2")
+picture.pack(anchor="e", padx=8)
+status = tk.Label(root, text="", bg=CLEAR, fg="white", font=("Segoe UI", 9), wraplength=180)
+status.pack(anchor="e", padx=8)
 photo = None
-status = tk.Label(root, text="", fg="#e2e8f0", bg=BG, font=("Segoe UI", 12, "bold"), wraplength=240)
-status.pack()
-heard_label = tk.Label(root, text="", fg="#64748b", bg=BG, font=("Segoe UI", 9), wraplength=240)
-heard_label.pack()
 talk_until = 0
+hide_at = 0
+drag = (0, 0)
+
+
+def grab(event):
+    global drag
+    drag = (event.x_root - root.winfo_x(), event.y_root - root.winfo_y())
+
+
+def move(event):
+    root.geometry(f"+{event.x_root - drag[0]}+{event.y_root - drag[1]}")
+
+
+menu = tk.Menu(root, tearoff=0)
+menu.add_command(label="Close Manoj", command=root.destroy)
+picture.bind("<Button-1>", grab)
+picture.bind("<B1-Motion>", move)
+picture.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
 
 
 def show(message):
-    global talk_until
-    status.config(text=message)
+    global talk_until, hide_at
+    status.config(text=message, bg="#0f172a")
     talk_until = time.time() + 1.5
+    hide_at = time.time() + (20 if "confirm" in message else 4)
 
 
 def animate():
-    global photo
+    global photo, hide_at
     now = time.time()
-    awake = now < awake_until
-    talking = now < talk_until
-    photo = ImageTk.PhotoImage(render(now, awake, talking))
-    canvas.itemconfig(picture, image=photo)
-    if not awake and not talking:
-        status.config(text='"Manoj" ani pilavandi')
-    root.after(50, animate)
+    face = render(now, now < awake_until, now < talk_until).crop((15, 0, 245, 230)).resize((ICON, ICON))
+    solid = face.getchannel("A").point(lambda a: 255 if a > 110 else 0)
+    icon = Image.new("RGB", face.size, CLEAR)
+    icon.paste(face.convert("RGB"), (0, 0), solid)
+    photo = ImageTk.PhotoImage(icon)
+    picture.config(image=photo)
+    if hide_at and now > hide_at:
+        status.config(text="", bg=CLEAR)
+        hide_at = 0
+    root.after(60, animate)
+
+
+messages = queue.Queue()  # text from voice.js to show in the window
+threading.Thread(target=lambda: [messages.put(line.strip()) for line in sys.stdin], daemon=True).start()
 
 
 def poll():
+    while not messages.empty():
+        show(messages.get())
+    global dictating, awake_until
+    if dictating and time.time() > dictate_until:
+        dictating = None
+        show("Search cancel ayyindi")
     while not audio.empty():
-        if rec.AcceptWaveform(audio.get()):
-            text = json.loads(rec.Result()).get("text", "")
-            if text:
-                print("heard:", text, file=sys.stderr, flush=True)
-                heard_label.config(text="heard: " + text)
-                handle(text)
+        active = free if dictating else rec
+        if not active.AcceptWaveform(audio.get()):
+            continue
+        text = json.loads(active.Result()).get("text", "")
+        if not text:
+            continue
+        print("heard:", text, file=sys.stderr, flush=True)
+        if not dictating:
+            handle(text)
+            continue
+        if text != "cancel":
+            print(f"query:{dictating}:{text}", flush=True)
+        dictating = None
+        awake_until = time.time() + AWAKE_SECONDS
     root.after(50, poll)
 
 
 rate = int(sd.query_devices(kind="input")["default_samplerate"])
 rec = KaldiRecognizer(model, rate, json.dumps(grammar))
+free = KaldiRecognizer(model, rate)  # no fixed phrases, used for search words
 
 audio = queue.Queue()
 with sd.RawInputStream(samplerate=rate, blocksize=rate // 4, dtype="int16", channels=1,

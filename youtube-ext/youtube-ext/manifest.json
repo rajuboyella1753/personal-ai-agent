@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Manoj for YouTube",
+  "version": "1.0",
+  "description": "Lets Manoj pick and play videos by voice.",
+  "content_scripts": [
+    { "matches": ["https://www.youtube.com/*"], "js": ["content.js"] }
+  ]
+}

@@ -76,7 +76,7 @@ def glowing(draw_shapes, color):
 
 
 def render(now, awake, talking):
-    frame = blank("RGBA", BG + (255,))
+    frame = blank("RGBA", BG + (0,))  # see-through background
     bob = int(math.sin(now * (3 if awake else 1.2)) * 5)
 
     if awake or talking:  # light waves while listening
@@ -109,4 +109,4 @@ def render(now, awake, talking):
         face.alpha_composite(glowing(features, color))
 
     frame.alpha_composite(ImageChops.offset(face, 0, bob * S))
-    return frame.convert("RGB").resize((W, H), Image.LANCZOS)
+    return frame.resize((W, H), Image.LANCZOS)

@@ -1,5 +1,5 @@
 # Closes or switches to app windows. Used by voice.js.
-param([string]$Action, [string]$Title = '', [string]$Class = '', [switch]$Shell)
+param([string]$Action, [string]$Title = '', [string]$Class = '', [switch]$Shell, [string]$Keys = '', [string]$Text = '')
 
 Add-Type -TypeDefinition @'
 using System;
@@ -29,6 +29,75 @@ public static class Win {
 }
 '@
 
+$terminals = 'WindowsTerminal', 'conhost', 'powershell', 'pwsh', 'cmd'
+
+if ($Action -in 'keys', 'min', 'max', 'restore') {
+  $front = [Win]::GetForegroundWindow()
+  if ($Action -eq 'min') { [void][Win]::ShowWindow($front, 6); return }
+  if ($Action -eq 'max') { [void][Win]::ShowWindow($front, 3); return }
+  if ($Action -eq 'restore') { [void][Win]::ShowWindow($front, 9); return }
+
+  if ($Title) {   # bring that window to the front first
+    $target = [Win]::All() | Where-Object {
+      $id = [uint32]0
+      [void][Win]::GetWindowThreadProcessId($_, [ref]$id)
+      [Win]::Text($_) -match $Title -and $terminals -notcontains (Get-Process -Id $id).ProcessName
+    } | Select-Object -First 1
+    if (-not $target) { Write-Host 'YouTube window not found.'; return }
+    if ([Win]::IsIconic($target)) { [void][Win]::ShowWindow($target, 9) }
+    [Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)   # Alt lets Windows change focus
+    [void][Win]::SetForegroundWindow($target)
+    [Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 300
+    $front = [Win]::GetForegroundWindow()
+    if ($front -ne $target) { Write-Host 'Windows did not allow switching.'; return }
+    Write-Host "Sending keys to: $([Win]::Text($front))"
+  }
+
+  if ($Keys -eq 'search') {
+    if (-not $Title) { return }
+    $old = Get-Clipboard -Raw
+    Set-Clipboard -Value $Text
+    $wsh = New-Object -ComObject WScript.Shell
+    foreach ($step in '/', '^a', '^v', '{ENTER}') {   # "/" jumps to YouTube's search bar
+      $wsh.SendKeys($step)
+      Start-Sleep -Milliseconds 350
+    }
+    if ($old) { Set-Clipboard -Value $old }
+    return
+  }
+
+  # Ctrl+C or Enter in Manoj's own terminal would stop it or run something
+  $owner = [uint32]0
+  [void][Win]::GetWindowThreadProcessId($front, [ref]$owner)
+  $inTerminal = $terminals -contains (Get-Process -Id $owner).ProcessName
+  if (($inTerminal -or [Win]::Text($front) -eq 'Manoj') -and $Keys -match 'ctrl|enter') {
+    Write-Host 'First switch to another window.'
+    return
+  }
+
+  $codes = @{ ctrl = 0x11; shift = 0x10; alt = 0x12; win = 0x5B; tab = 0x09; enter = 0x0D; esc = 0x1B
+    left = 0x25; up = 0x26; right = 0x27; down = 0x28; volumedown = 0xAE; volumeup = 0xAF; pageup = 0x21; pagedown = 0x22; home = 0x24; end = 0x23
+    f5 = 0x74; f11 = 0x7A; playpause = 0xB3; nexttrack = 0xB0; prevtrack = 0xB1 }
+  $times = 1
+  if ($Keys -match '^(.*)\*(\d+)$') { $Keys = $Matches[1]; $times = [int]$Matches[2] }
+  $list = @($Keys -split '\+' | ForEach-Object {
+    if ($codes.ContainsKey($_)) { $codes[$_] } else { [int][char]$_.ToUpper() }
+  })
+  $extended = 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x5B
+  1..$times | ForEach-Object {
+  foreach ($k in $list) {
+    [Win]::keybd_event($k, 0, [int]($extended -contains $k), [UIntPtr]::Zero)
+  }
+  [array]::Reverse($list)
+  foreach ($k in $list) {
+    [Win]::keybd_event($k, 0, 2 -bor [int]($extended -contains $k), [UIntPtr]::Zero)
+  }
+  [array]::Reverse($list)
+  }
+  return
+}
+
 # Never touch the windows that are running Manoj
 $mine = @()
 $id = $PID
@@ -36,21 +105,21 @@ while ($id -and $mine -notcontains $id) {
   $mine += $id
   $id = (Get-CimInstance Win32_Process -Filter "ProcessId=$id").ParentProcessId
 }
-$keep = 'WindowsTerminal', 'conhost', 'powershell', 'pwsh', 'cmd'
+$keep = $terminals
 
 $windows = foreach ($h in [Win]::All()) {
   $owner = [uint32]0
   [void][Win]::GetWindowThreadProcessId($h, [ref]$owner)
-  $text = [Win]::Text($h)
+  $caption = [Win]::Text($h)
   $kind = [Win]::Kind($h)
   $name = (Get-Process -Id $owner).ProcessName
-  if (-not $text -or $text -eq 'Manoj' -or $kind -in 'Progman', 'WorkerW', 'Shell_TrayWnd') { continue }
+  if (-not $caption -or $caption -eq 'Manoj' -or $kind -in 'Progman', 'WorkerW', 'Shell_TrayWnd') { continue }
   # Switching is harmless, so only closing skips the terminal windows
   if ($Action -ne 'switch') {
     if ($mine -contains [int]$owner -and $name -ne 'explorer') { continue }
     if ($keep -contains $name) { continue }
   }
-  [pscustomobject]@{ Handle = $h; Title = $text; Kind = $kind; Name = $name }
+  [pscustomobject]@{ Handle = $h; Title = $caption; Kind = $kind; Name = $name }
 }
 
 function Focus($h) {
