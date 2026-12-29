@@ -5,7 +5,6 @@ import path from "node:path";
 
 import { commands } from "../data/registry.js";
 import { confirmAction } from "../security/confirm.js";
-import { understandCommand } from "../ai/understand.js";
 import { readProject } from "../project/projectReader.js";
 
 import {
@@ -19,7 +18,6 @@ import {
   printDueTasks,
   parseTaskDate,
 } from "../tasks/taskManager.js";
-import { analyzeCode } from "../project/codeAnalyzer.js";
 import {
   shutdown,
   restart,
@@ -2076,241 +2074,26 @@ function parseNaturalTaskInput(input) {
 }
 
 // ==========================================================
-// PROJECT / CODE ANALYSIS
+// PROJECT FILE LIST
 // ==========================================================
 
-async function handleProjectRequest(
-  input
-) {
-  const text =
-    input.toLowerCase();
-
-  const filenameMatch =
-    input.match(
-      /\b[\w.-]+\.(?:jsx|tsx|js|ts|html|css)\b/i
-    );
-
-  const mentionsProject =
-    /\bproject folder\b|\bproject files\b|\bcurrent project\b/i.test(
-      text
-    );
-
-  const mentionsHome =
-    /\bhome\b|\bhomepage\b/i.test(
-      text
-    );
-
-  const explicitlyExplainsCode =
-    /\bexplain\b|\bread\b|\bdescribe\b|\banalyze\b|\bcode cheppu\b|\bcode ardham\b/i.test(
-      text
-    );
-
+async function handleProjectRequest(input) {
   const asksToScan =
-    mentionsProject &&
-    /\bcheck\b|\bscan\b|\bfiles\b|\bfolder\b|\blist\b|\bwhat\b|\bshow\b/i.test(
-      text
-    );
+    /\bproject folder\b|\bproject files\b|\bcurrent project\b/i.test(input) &&
+    /\bcheck\b|\bscan\b|\bfiles\b|\bfolder\b|\blist\b|\bwhat\b|\bshow\b/i.test(input);
 
-  const asksForSpecificFile =
-    Boolean(filenameMatch) ||
-    (
-      mentionsHome &&
-      /\bopen\b|\bshow\b|\bcheck\b|\bread\b|\bexplain\b|\banalyze\b|\bdescribe\b/i.test(
-        text
-      )
-    );
-
-  if (
-    !explicitlyExplainsCode &&
-    !asksForSpecificFile &&
-    !asksToScan
-  ) {
+  if (!asksToScan) {
     return false;
   }
 
   try {
-    console.log(
-      "\nRuth: Project files ni scan chesthunna..."
-    );
-
-    const files =
-      await readProject(
-        getWorkingDirectory()
-      );
-
-    if (
-      asksToScan &&
-      !explicitlyExplainsCode &&
-      !asksForSpecificFile
-    ) {
-      printProjectFiles(
-        files
-      );
-
-      return true;
-    }
-
-    let file = null;
-
-    if (filenameMatch) {
-      const requestedName =
-        filenameMatch[0]
-          .toLowerCase();
-
-      file =
-        files.find(
-          (item) =>
-            path
-              .basename(item.path)
-              .toLowerCase() ===
-            requestedName
-        );
-
-      if (!file) {
-        const requestedStem =
-          path.parse(
-            requestedName
-          ).name;
-
-        const matches =
-          files.filter(
-            (item) =>
-              path
-                .parse(
-                  path.basename(
-                    item.path
-                  )
-                )
-                .name
-                .toLowerCase()
-                .includes(
-                  requestedStem
-                )
-          );
-
-        console.log(
-          `Ruth: ${requestedName} exact match dorakaledu.`
-        );
-
-        if (
-          matches.length > 0
-        ) {
-          console.log(
-            "Similar files:"
-          );
-
-          for (
-            const item of matches
-          ) {
-            console.log(
-              "- " + item.path
-            );
-          }
-        } else {
-          console.log(
-            "Similar source files kuda dorakaledu."
-          );
-        }
-
-        return true;
-      }
-    } else if (
-      mentionsHome
-    ) {
-      file =
-        files.find(
-          (item) =>
-            /^home(page)?\.(jsx|tsx|js|ts)$/i.test(
-              path.basename(
-                item.path
-              )
-            )
-        );
-    }
-
-    if (!file) {
-      console.log(
-        "Ruth: Ye file analyze cheyyalo filename clear ga dorakaledu."
-      );
-
-      console.log(
-        "Example: explain login.jsx code or explain Home.jsx"
-      );
-
-      return true;
-    }
-
-    console.log(
-      `Ruth: ${file.path} file read chesanu.`
-    );
-
-    console.log(
-      "Ruth: Code logic and errors analyze chesthunna...\n"
-    );
-
-    const report =
-      await analyzeCode(
-        file
-      );
-
-    console.log(
-      "\n========================================"
-    );
-
-    console.log(
-      "          RUTH CODE ANALYSIS"
-    );
-
-    console.log(
-      `          File: ${report.file}`
-    );
-
-    console.log(
-      "========================================\n"
-    );
-
-    console.log(
-      report.explanation
-    );
-
-    if (
-      report.truncated
-    ) {
-      console.log(
-        "\nNote: File chala pedda ga undhi. Analysis kosam first 10,000 characters matrame use chesam."
-      );
-    }
-
-    console.log(
-      "\n========================================"
-    );
-
-    console.log(
-      "          ANALYSIS COMPLETE"
-    );
-
-    console.log(
-      "========================================"
-    );
-
-    return true;
+    console.log("\nRuth: Project files ni scan chesthunna...");
+    printProjectFiles(await readProject(getWorkingDirectory()));
   } catch (error) {
-    if (
-      error.name ===
-      "TimeoutError"
-    ) {
-      console.error(
-        "Ruth: Project scan or AI analysis timed out."
-      );
-    } else {
-      console.error(
-        "Ruth: Project task failed:",
-        error.message
-      );
-    }
-
-    return true;
+    console.error("Ruth: Project scan failed:", error.message);
   }
+
+  return true;
 }
 
 // ==========================================================
@@ -3067,25 +2850,16 @@ export async function executeCommand(
   }
 
   // ========================================================
-  // REGISTERED COMMAND / OLLAMA
+  // REGISTERED COMMAND
   // ========================================================
 
-  const command =
-    Object.hasOwn(
-      commands,
-      directCommand
-    )
-      ? directCommand
-      : await understandCommand(
-          input
-        );
+  const command = directCommand;
 
   // ========================================================
   // UNKNOWN
   // ========================================================
 
   if (
-    !command ||
     !Object.hasOwn(
       commands,
       command
