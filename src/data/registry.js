@@ -43,13 +43,21 @@ const powershell = (
   ],
 });
 
+// Opens the installed app from the Start menu; falls back to the website
+const desktopApp = (description, appName, fallbackUrl) =>
+  powershell(
+    description,
+    `$app = Get-StartApps | Where-Object { $_.Name -like '*${appName}*' } | Select-Object -First 1; if ($app) { Start-Process ('shell:AppsFolder\\' + $app.AppID) } else { Start-Process '${fallbackUrl}' }`
+  );
+
 export const commands = {
   // ==========================================
   // WEBSITES
   // ==========================================
 
-  "open youtube": website(
-    "Open YouTube in the default browser",
+    "open youtube": desktopApp(
+    "Open YouTube app",
+    "YouTube",
     "https://www.youtube.com"
   ),
 
@@ -68,8 +76,9 @@ export const commands = {
     "https://github.com"
   ),
 
-  "open chatgpt": website(
-    "Open ChatGPT",
+  "open chatgpt": desktopApp(
+    "Open ChatGPT app",
+    "ChatGPT",
     "https://chatgpt.com"
   ),
 
@@ -797,8 +806,9 @@ export const commands = {
     ["/c", "start", "brave"]
   ),
 
-  "open gemini": website(
-    "Open Google Gemini AI",
+  "open gemini": desktopApp(
+    "Open Gemini app",
+    "Gemini",
     "https://gemini.google.com"
   ),
 
@@ -820,7 +830,11 @@ export const commands = {
     ),
     ["--cd=" + projectFolder]
   ),
-
+    "open camera": windowsApp(
+    "Open Windows Camera",
+    "explorer.exe",
+    ["microsoft.windows.camera:"]
+  ),
   "open git bash": windowsApp(
     "Open Git Bash in the project folder",
     path.join(
