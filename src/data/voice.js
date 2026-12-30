@@ -617,6 +617,8 @@ function createBrain(io) {
 
   // ---------- Understanding the sentence ----------
   const keyRules = [
+    // "close this" = whatever window is in front ("close it" = what Manoj opened)
+    [/^close (this|(this |the )?(window|screen|app)|this (one|folder|file|project|page))( on (the )?screen)?$/, "alt+f4"],
     [/^(switch |go )?(to )?(the )?next tab$/, "ctrl+tab"],
     [/^(switch |go )?(to )?(the )?(previous|last) tab$/, "ctrl+shift+tab"],
     [/^(switch|change) tabs?$/, "ctrl+tab"],

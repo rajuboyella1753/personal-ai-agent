@@ -1,7 +1,7 @@
 # Closes or switches to app windows. Used by voice.js.
 param([string]$Action, [string]$Title = '', [string]$Class = '', [switch]$Shell, [string]$Keys = '', [string]$Text = '')
 
-Add-Type -TypeDefinition @'
+$source = @'
 using System;
 using System.Text;
 using System.Collections.Generic;
@@ -34,6 +34,10 @@ public static class Win {
   public static string Kind(IntPtr h) { var s = new StringBuilder(256); GetClassName(h, s, 256); return s.ToString(); }
 }
 '@
+# Compiling takes a second or two, so do it once and reuse the result
+$dll = Join-Path $env:TEMP "manoj-win-$($source.Length).dll"
+if (-not (Test-Path $dll)) { try { Add-Type -TypeDefinition $source -OutputAssembly $dll } catch {} }
+if (Test-Path $dll) { Add-Type -Path $dll } else { Add-Type -TypeDefinition $source }
 
 $terminals = 'WindowsTerminal', 'conhost', 'powershell', 'pwsh', 'cmd'
 
@@ -106,7 +110,7 @@ if ($Action -in 'keys', 'min', 'max', 'restore') {
 
   $codes = @{ ctrl = 0x11; shift = 0x10; alt = 0x12; win = 0x5B; tab = 0x09; enter = 0x0D; esc = 0x1B
     left = 0x25; up = 0x26; right = 0x27; down = 0x28; volumedown = 0xAE; volumeup = 0xAF; pageup = 0x21; pagedown = 0x22; home = 0x24; end = 0x23
-    f5 = 0x74; f11 = 0x7A; playpause = 0xB3; nexttrack = 0xB0; prevtrack = 0xB1 }
+    f4 = 0x73; f5 = 0x74; f11 = 0x7A; playpause = 0xB3; nexttrack = 0xB0; prevtrack = 0xB1 }
   $times = 1
   if ($Keys -match '^(.*)\*(\d+)$') { $Keys = $Matches[1]; $times = [int]$Matches[2] }
   $list = @($Keys -split '\+' | ForEach-Object {

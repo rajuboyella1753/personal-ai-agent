@@ -12,12 +12,13 @@ from avatar import render
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stdin.reconfigure(encoding="utf-8")
 
-model = WhisperModel("small.en", device="cpu", compute_type="int8",
+model = WhisperModel("base.en", device="cpu", compute_type="int8",   # base = fast; "small.en" = more accurate but slower
                      download_root=r"B:\whisper-models")  # downloads once, stays off C
 HINT = ("Manoj, open B drive. Manoj, find the sudara folder. Manoj, open it in VS Code. "
         "Manoj, open this folder in Git Bash. Manoj, git status. Manoj, maximize. Manoj, scroll down.")
 WAKE = re.compile(r"^\W*(?:(?:hey|hi|ok|okay)\W+)?(?:manoj|manoje|manooj|mano j|man oj|manage|manos|manuj|oj)\b\W*", re.I)
-awake_until = 0   # after a bare "Manoj", the next sentence is for him
+awake_until = 0   # called once, he stays awake until "Manoj rest"
+REST = re.compile(r"^(rest|take rest|take a rest|wait)\W*$", re.I)
 
 # ---------- Manoj icon ----------
 ICON = 80          # size in pixels; change to make it bigger or smaller
@@ -102,7 +103,7 @@ def poll():
     while not messages.empty():
         state, text = messages.get()
         if state == "awake":          # a command ran: 30 more seconds without "Manoj"
-            awake_until = time.time() + 30
+            pass                      # already awake
         else:
             show(text, state)
     root.after(50, poll)
@@ -110,7 +111,7 @@ def poll():
 
 def understand(sound):
     global awake_until
-    parts, _ = model.transcribe(sound, language="en", initial_prompt=HINT, beam_size=3,
+    parts, _ = model.transcribe(sound, language="en", initial_prompt=HINT, beam_size=1,
                                 vad_filter=True, condition_on_previous_text=False)
     text = " ".join(p.text.strip() for p in parts if p.no_speech_prob < 0.6).strip()
     if not text:
@@ -122,8 +123,13 @@ def understand(sound):
         text = text[match.end():].strip()
     elif time.time() > awake_until:
         return                       # not meant for Manoj
+    if match and REST.match(text):
+        awake_until = 0
+        messages.put(("listen", 'Rest teesukuntunna. "Manoj" ani piliste vasta'))
+        return
+    if match:
+        awake_until = float("inf")
     if not text.strip(" .!?"):
-        awake_until = time.time() + 30
         messages.put(("listen", "Cheppu Raju"))
         return
     if match:
@@ -150,7 +156,7 @@ def listen():
             sentence = before[:]
         sentence.append(block)
         quiet = 0 if loud else quiet + 1
-        if quiet >= 9 or len(sentence) >= 120:   # 0.9 s pause, or 12 s
+        if quiet >= 6 or len(sentence) >= 120:   # 0.6 s pause, or 12 s
             if len(sentence) - quiet > 4:
                 try:
                     understand(np.concatenate(sentence))
