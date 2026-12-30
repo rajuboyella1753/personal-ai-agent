@@ -19,6 +19,12 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
+  [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out Point p);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int data, UIntPtr e);
   public static IntPtr[] All() {
     var list = new List<IntPtr>();
     EnumWindows((h, l) => { if (IsWindowVisible(h)) list.Add(h); return true; }, IntPtr.Zero);
@@ -30,6 +36,18 @@ public static class Win {
 '@
 
 $terminals = 'WindowsTerminal', 'conhost', 'powershell', 'pwsh', 'cmd'
+
+if ($Action -eq 'wheel') {   # turn the mouse wheel over the front window: scrolls any app
+  $rect = New-Object 'Win+Rect'; $old = New-Object 'Win+Point'
+  [void][Win]::GetWindowRect([Win]::GetForegroundWindow(), [ref]$rect)
+  [void][Win]::GetCursorPos([ref]$old)
+  [void][Win]::SetCursorPos([int](($rect.Left + $rect.Right) / 2), [int](($rect.Top + $rect.Bottom) / 2))
+  $way, $count = $Keys -split '\*'
+  $delta = if ($way -eq 'up') { 120 } else { -120 }
+  1..([int]$count) | ForEach-Object { [Win]::mouse_event(0x0800, 0, 0, $delta, [UIntPtr]::Zero); Start-Sleep -Milliseconds 25 }
+  [void][Win]::SetCursorPos($old.X, $old.Y)
+  return
+}
 
 if ($Action -in 'keys', 'min', 'max', 'restore') {
   $front = [Win]::GetForegroundWindow()
@@ -63,6 +81,16 @@ if ($Action -in 'keys', 'min', 'max', 'restore') {
       $wsh.SendKeys($step)
       Start-Sleep -Milliseconds 350
     }
+    if ($old) { Set-Clipboard -Value $old }
+    return
+  }
+
+  if ($Keys -in 'tabsearch', 'type') {
+    $old = Get-Clipboard -Raw
+    Set-Clipboard -Value $Text
+    $wsh = New-Object -ComObject WScript.Shell
+    $steps = if ($Keys -eq 'type') { @('^v') } else { @('^+a', '^v', '{ENTER}') }   # Ctrl+Shift+A = tab search
+    foreach ($step in $steps) { $wsh.SendKeys($step); Start-Sleep -Milliseconds 400 }
     if ($old) { Set-Clipboard -Value $old }
     return
   }

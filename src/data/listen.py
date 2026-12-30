@@ -1,101 +1,23 @@
-# Offline listener (Vosk, Indian English). Prints each recognised command.
-import json, os, queue, sys, threading, time
+# Manoj's ears: Whisper running on this laptop. Prints each sentence meant for Manoj.
+import os, queue, re, sys, threading, time
 import tkinter as tk
 
+import numpy as np
 import sounddevice as sd
-import vosk
+from faster_whisper import WhisperModel
 from PIL import Image, ImageTk
-from vosk import KaldiRecognizer, Model, SetLogLevel
 
 from avatar import render
 
-SetLogLevel(-1)
-vosk.MODEL_DIRS[:] = [r"B:\vosk-models"]  # keep the model off the C drive
-model = Model(model_name="vosk-model-small-en-in-0.4")  # downloads once
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stdin.reconfigure(encoding="utf-8")
 
-# How to say words the model does not know
-SAY_AS = {
-    "notepad": "note pad", "vscode": "vs code", "vs": "v s", "youtube": "you tube",
-    "github": "git hub", "gmail": "g mail", "chatgpt": "chat g p t", "whatsapp": "whats app",
-    "linkedin": "linked in", "stackoverflow": "stack overflow", "localhost": "local host",
-    "powershell": "power shell", "gitignore": "git ignore", "json": "jason", "js": "j s",
-    "npm": "n p m", "dns": "d n s", "ip": "i p", "git": "get", "downloads": "down loads", "todo": "to do", "netstat": "net stat",
-    "3000": "three thousand", "5000": "five thousand", "5173": "five one seven three",
-}
-
-
-def known(word):
-    return model.vosk_model_find_word(word) >= 0
-
-
-def spoken(phrase):
-    words = []
-    for word in phrase.split():
-        if not known(word):
-            word = SAY_AS.get(word, word)
-        words += [w if known(w) else SAY_AS.get(w, w) for w in word.split()]
-    return " ".join(words)
-
-
-# Wake word: use the first spelling the model knows
-WAKE = next((w for w in ("manoj", "man oj", "man age") if all(map(known, w.split()))), None)
-if not WAKE:
-    sys.exit("The voice model cannot hear the name Manoj.")
-AWAKE_SECONDS = 30
-NEEDS_NAME = ("confirm", "cancel")  # always need the name
-
-table = {}  # what you say -> command
-with open(os.environ["VOICE_PHRASE_FILE"], encoding="utf-8") as f:
-    wanted = json.load(f)
-for command in wanted["phrases"] + wanted["extra"]:
-    say = spoken(command)
-    missing = [w for w in say.split() if not known(w)]
-    if missing:
-        if command in wanted["phrases"]:
-            print(f'cannot hear "{command}" (unknown: {", ".join(missing)})', file=sys.stderr)
-        continue
-    if say != command and command in wanted["phrases"]:
-        print(f'for "{command}" say "{say}"', file=sys.stderr)
-    table.setdefault(say, command)
-
-WAKE_ALONE = [w for w in (WAKE, "oj") if all(map(known, w.split()))]
-grammar = WAKE_ALONE + list(table) + [f"{WAKE} {say}" for say in table] + ["[unk]"]
-awake_until = 0
-SEARCHES = os.environ.get("VOICE_SEARCHES", "").split("|")
-dictating = None   # the search command waiting for its words
-dictate_until = 0
-
-
-def handle(text):
-    global awake_until, dictating, dictate_until
-    if text in WAKE_ALONE:
-        text = WAKE
-    named = text == WAKE or text.startswith(WAKE + " ")
-    say = text[len(WAKE):].strip() if named else text
-    if named and not say:
-        awake_until = time.time() + AWAKE_SECONDS
-        print("Manoj: cheppu Raju", file=sys.stderr, flush=True)
-        show("Cheppu Raju")
-        return
-    command = table.get(say)
-    if not command:
-        return
-    if not named and (command in NEEDS_NAME or time.time() > awake_until):
-        print('(say "Manoj" first)', file=sys.stderr, flush=True)
-        show('Mundu "Manoj" anandi')
-        return
-    awake_until = time.time() + AWAKE_SECONDS
-    if command in SEARCHES:
-        dictating, dictate_until = command, time.time() + 12
-        rec.Reset()
-        free.Reset()
-        show("Em search cheyali? cheppandi")
-        print("say the words to search", file=sys.stderr, flush=True)
-        return
-    print(command, flush=True)
-    risky = command in os.environ.get("VOICE_RISKY", "").split("|")
-    show('"Manoj confirm" cheppandi' if risky else command)
-
+model = WhisperModel("small.en", device="cpu", compute_type="int8",
+                     download_root=r"B:\whisper-models")  # downloads once, stays off C
+HINT = ("Manoj, open B drive. Manoj, find the sudara folder. Manoj, open it in VS Code. "
+        "Manoj, open this folder in Git Bash. Manoj, git status. Manoj, maximize. Manoj, scroll down.")
+WAKE = re.compile(r"^\W*(?:(?:hey|hi|ok|okay)\W+)?(?:manoj|manoje|manooj|mano j|man oj|manage|manos|manuj|oj)\b\W*", re.I)
+awake_until = 0   # after a bare "Manoj", the next sentence is for him
 
 # ---------- Manoj icon ----------
 ICON = 80          # size in pixels; change to make it bigger or smaller
@@ -107,11 +29,18 @@ root.overrideredirect(True)  # no title bar or border
 root.attributes("-topmost", True)
 if sys.platform == "win32":
     root.attributes("-transparentcolor", CLEAR)
-root.geometry(f"190x130+{root.winfo_screenwidth() - 200}+{root.winfo_screenheight() - 190}")
+root.geometry(f"360x230+{root.winfo_screenwidth() - 370}+{root.winfo_screenheight() - 290}")
 picture = tk.Label(root, bg=CLEAR, bd=0, cursor="hand2")
 picture.pack(anchor="e", padx=8)
-status = tk.Label(root, text="", bg=CLEAR, fg="white", font=("Segoe UI", 9), wraplength=180)
-status.pack(anchor="e", padx=8)
+card = tk.Frame(root, bg="#111827")           # message card under the icon
+stripe = tk.Frame(card, bg="#22c55e", width=4)  # colour shows the state
+stripe.pack(side="left", fill="y")
+body = tk.Frame(card, bg="#111827")
+body.pack(side="left", padx=10, pady=8)
+title = tk.Label(body, bg="#111827", fg="#22c55e", font=("Segoe UI Semibold", 9), anchor="w")
+title.pack(fill="x")
+status = tk.Label(body, bg="#111827", fg="#f9fafb", font=("Segoe UI", 10), wraplength=310, justify="left", anchor="w")
+status.pack(fill="x")
 photo = None
 talk_until = 0
 hide_at = 0
@@ -134,11 +63,19 @@ picture.bind("<B1-Motion>", move)
 picture.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
 
 
-def show(message):
+COLOURS = {"listen": ("#38bdf8", "LISTENING"), "work": ("#facc15", "WORKING"),
+           "done": ("#22c55e", "DONE"), "error": ("#f87171", "ATTENTION"), "ask": ("#fb923c", "CONFIRM")}
+
+
+def show(message, state="done"):
     global talk_until, hide_at
-    status.config(text=message, bg="#0f172a")
+    colour, label = COLOURS.get(state, COLOURS["done"])
+    stripe.config(bg=colour)
+    title.config(text=label, fg=colour)
+    status.config(text=message[:260])
+    card.pack(anchor="e", padx=8, pady=(4, 0))
     talk_until = time.time() + 1.5
-    hide_at = time.time() + (20 if "confirm" in message else 4)
+    hide_at = time.time() + (30 if state == "ask" else 9)
 
 
 def animate():
@@ -151,48 +88,82 @@ def animate():
     photo = ImageTk.PhotoImage(icon)
     picture.config(image=photo)
     if hide_at and now > hide_at:
-        status.config(text="", bg=CLEAR)
+        card.pack_forget()
         hide_at = 0
     root.after(60, animate)
 
 
-messages = queue.Queue()  # text from voice.js to show in the window
-threading.Thread(target=lambda: [messages.put(line.strip()) for line in sys.stdin], daemon=True).start()
+messages = queue.Queue()  # ("state", "text") for the card
+threading.Thread(target=lambda: [messages.put(line.strip().partition("|")[::2]) for line in sys.stdin], daemon=True).start()
 
 
 def poll():
+    global awake_until
     while not messages.empty():
-        show(messages.get())
-    global dictating, awake_until
-    if dictating and time.time() > dictate_until:
-        dictating = None
-        show("Search cancel ayyindi")
-    while not audio.empty():
-        active = free if dictating else rec
-        if not active.AcceptWaveform(audio.get()):
-            continue
-        text = json.loads(active.Result()).get("text", "")
-        if not text:
-            continue
-        print("heard:", text, file=sys.stderr, flush=True)
-        if not dictating:
-            handle(text)
-            continue
-        if text != "cancel":
-            print(f"query:{dictating}:{text}", flush=True)
-        dictating = None
-        awake_until = time.time() + AWAKE_SECONDS
+        state, text = messages.get()
+        if state == "awake":          # a command ran: 30 more seconds without "Manoj"
+            awake_until = time.time() + 30
+        else:
+            show(text, state)
     root.after(50, poll)
 
 
-rate = int(sd.query_devices(kind="input")["default_samplerate"])
-rec = KaldiRecognizer(model, rate, json.dumps(grammar))
-free = KaldiRecognizer(model, rate)  # no fixed phrases, used for search words
+def understand(sound):
+    global awake_until
+    parts, _ = model.transcribe(sound, language="en", initial_prompt=HINT, beam_size=3,
+                                vad_filter=True, condition_on_previous_text=False)
+    text = " ".join(p.text.strip() for p in parts if p.no_speech_prob < 0.6).strip()
+    if not text:
+        return
+    print("heard:", text, file=sys.stderr, flush=True)
+    match = WAKE.match(text)
+    kind = "task" if match else "more"
+    if match:
+        text = text[match.end():].strip()
+    elif time.time() > awake_until:
+        return                       # not meant for Manoj
+    if not text.strip(" .!?"):
+        awake_until = time.time() + 30
+        messages.put(("listen", "Cheppu Raju"))
+        return
+    if match:
+        messages.put(("listen", "Vinnanu: " + text))
+    print(f"{kind}:{text}", flush=True)
 
+
+RATE = 16000
 audio = queue.Queue()
-with sd.RawInputStream(samplerate=rate, blocksize=rate // 4, dtype="int16", channels=1,
-                       callback=lambda data, *_: audio.put(bytes(data))):
+
+
+def listen():
+    """Cuts the microphone stream into sentences at pauses."""
+    noise, sentence, quiet, before = 0.004, [], 0, []
+    while True:
+        block = audio.get()          # 0.1 second
+        level = float(np.sqrt(np.mean(block ** 2)))
+        loud = level > max(noise * 3, 0.008)
+        if not sentence and not loud:
+            noise = 0.95 * noise + 0.05 * level
+            before = (before + [block])[-3:]
+            continue
+        if not sentence:
+            sentence = before[:]
+        sentence.append(block)
+        quiet = 0 if loud else quiet + 1
+        if quiet >= 9 or len(sentence) >= 120:   # 0.9 s pause, or 12 s
+            if len(sentence) - quiet > 4:
+                try:
+                    understand(np.concatenate(sentence))
+                except Exception as error:
+                    print("listen error:", error, file=sys.stderr, flush=True)
+            sentence, quiet, before = [], 0, []
+
+
+with sd.InputStream(samplerate=RATE, blocksize=RATE // 10, dtype="float32", channels=1,
+                    callback=lambda data, *_: audio.put(data[:, 0].copy())):
+    threading.Thread(target=listen, daemon=True).start()
     print("READY", flush=True)
     animate()
     poll()
+    show('"Manoj" ani piliste vintanu', "listen")
     root.mainloop()

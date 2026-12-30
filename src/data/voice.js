@@ -1,5 +1,5 @@
 // Manoj: voice control.  Needs listen.py, avatar.py and windows.ps1 beside it.
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,14 +17,13 @@ const aliases = { "health check": "lhr" };
 // These ask for "Manoj confirm" first
 const risky = ["shutdown", "restart", "sleep", "hibernate", "empty recycle bin", "kill node",
   "kill chrome", "git add", "git pull", "git push", "set execution policy", "npm install", "close all"];
-// These open in their own window and stay open
-const newWindow = ["npm start", "npm run dev", "open powershell", "open command prompt"];
 // Handled by Ruth (execute.js)
 const ruthCommands = ["start frontend", "start backend", "start both", "stop frontend",
   "stop backend", "stop both", "server status", "show tasks", "due tasks"];
 
 // Manoj stays silent; messages appear in his window
-const show = (text) => listener.stdin.write(text + "\n");
+// state: "work", "done", "error" or "ask" (sets the colour of the card)
+const show = (text, state = "done") => listener.stdin.write(`${state}|${String(text).replace(/\s+/g, " ")}\n`);
 
 // ---------- Windows: app windows and keys ----------
 const script = (...args) => ["powershell.exe",
@@ -127,22 +126,13 @@ for (const [app, title] of Object.entries(apps)) {
 }
 
 // ---------- Questions Manoj can answer ----------
-function sayBattery() {
-  const result = spawnSync("powershell.exe",
-    ["-NoProfile", "-Command", "(Get-CimInstance Win32_Battery).EstimatedChargeRemaining"],
-    { encoding: "utf8" });
-  const level = parseInt(result.stdout, 10);
-  const text = `Battery: ${level || "unknown"}%`;
-  console.log(text);
-  show(text);
-}
 const answers = {
   "what time": () => {
     const text = new Date().toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
     console.log(text);
     show(text);
   },
-  "battery": sayBattery,
+  "battery": () => brain.batteryReport(),
 };
 
 // ---------- Voice search: the next sentence you say is the search text ----------
@@ -155,11 +145,113 @@ const searches = {
 function search(name, words) {
   console.log(`\n> ${name}: ${words}`);
   show(words);
+  if (dictation[name]) return dictation[name](words);
   if (name !== "search google") { // type it into the YouTube app that is already open
     return start(...script("-Action", "keys", "-Keys", "search", "-Title", "(^| - )YouTube($| - )", "-Text", words));
   }
   start("rundll32.exe", ["url.dll,FileProtocolHandler", searches[name] + encodeURIComponent(words)]);
 }
+
+// ---------- Files ----------
+const home = os.homedir();
+const fileFolders = ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"]
+  .map((name) => path.join(home, name)).concat(process.cwd());
+const numbers = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+let found = []; // the list "open one" ... "open nine" refers to
+
+function listFiles(folders) {
+  const files = new Map();
+  const queue = folders.map((dir) => [dir, 0]);
+  while (queue.length && files.size < 20000) {
+    const [dir, depth] = queue.shift();
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "desktop.ini") continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < 4) queue.push([full, depth + 1]);
+      } else if (!/\.(tmp|crdownload|part)$/i.test(entry.name)) {
+        try { files.set(full, fs.statSync(full).mtimeMs); } catch {}
+      }
+    }
+  }
+  return [...files].sort((a, b) => b[1] - a[1]).map(([file]) => file); // newest first
+}
+
+function showText(lines) {
+  const report = path.join(os.tmpdir(), "manoj-report.txt");
+  fs.writeFileSync(report, "\ufeff" + lines.join("\r\n"), "utf8");
+  openWindow(`Get-Content -Encoding UTF8 -LiteralPath '${report.replaceAll("'", "''")}'`);
+}
+
+function showFiles(files) {
+  found = files.slice(0, 9);
+  if (!found.length) return show("File dorakaledu");
+  showText([...found.map((file, i) => `${i + 1}. ${path.basename(file)}    (${path.dirname(file)})`),
+    "", 'Say "Manoj open one" (or two, three ...)']);
+}
+
+function openFile(file) {
+  if (!file) return show("Mundu file list chudandi");
+  console.log("Opening", file);
+  // Programs and scripts are only pointed at, never run by voice
+  if (/\.(exe|msi|bat|cmd|ps1|vbs|js|jar|scr|com|lnk|reg)$/i.test(file)) {
+    return start("explorer.exe", ["/select,", file]);
+  }
+  start("powershell.exe", ["-NoProfile", "-Command", `Invoke-Item -LiteralPath '${file.replaceAll("'", "''")}'`]);
+}
+
+function findFile(words) {
+  const wanted = words.toLowerCase().split(" ").filter((w) => !["the", "a", "file"].includes(w));
+  const clean = (file) => path.basename(file).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const files = listFiles(fileFolders);
+  let matches = files.filter((f) => wanted.every((w) => clean(f).includes(w)));
+  if (!matches.length) matches = files.filter((f) => wanted.some((w) => w.length > 2 && clean(f).includes(w)));
+  showFiles(matches);
+}
+
+// ---------- Notes, tasks, reminders, routines ----------
+const notesFile = path.join(home, "Documents", "manoj-notes.txt");
+
+function takeNote(words) {
+  fs.appendFileSync(notesFile, `${new Date().toLocaleString("en-IN")} - ${words}\r\n`, "utf8");
+  show("Note saved");
+}
+
+async function addTask(words) {
+  await runRuth(`task today: ${words}`);
+  show("Task added");
+}
+
+function remind(minutes) {
+  show(`Reminder set: ${minutes} min`);
+  setTimeout(() => start("powershell.exe", ["-NoProfile", "-Command",
+    `(New-Object -ComObject WScript.Shell).Popup('${minutes} minutes ayyindi!', 0, 'Manoj', 0x40040)`]), minutes * 60000).unref();
+}
+
+// Change this to whatever you want "start work" to do
+function startWork() {
+  run("open brave");
+  if (fs.existsSync(path.join(process.cwd(), "frontend"))) runRuth("start frontend"); // also opens VS Code
+  else run("open vscode");
+}
+
+const tools = {
+  "open latest download": () => openFile(listFiles([path.join(home, "Downloads")])[0]),
+  "recent files": () => showFiles(listFiles(fileFolders)),
+  "start work": startWork,
+  "show notes": () => showText(fs.existsSync(notesFile) ? fs.readFileSync(notesFile, "utf8").split(/\r?\n/) : ["No notes yet."]),
+  "remind me five minutes": () => remind(5),
+  "remind me ten minutes": () => remind(10),
+  "remind me fifteen minutes": () => remind(15),
+  "remind me thirty minutes": () => remind(30),
+  "remind me one hour": () => remind(60),
+};
+numbers.forEach((word, i) => { tools[`open ${word}`] = () => openFile(found[i]); });
+
+// Commands that take the next sentence you say
+const dictation = { "find file": findFile, "take note": takeNote, "add task": addTask };
 
 // ---------- Running things ----------
 const system = {
@@ -179,13 +271,26 @@ function start(executable, args, options = {}) {
   child.on("error", (error) => console.log("Could not run:", error.message));
 }
 
+// Manoj's own terminal is hidden, so results need a window of their own
+const noOutput = ["mute volume", "volume up", "volume down"];
+const showsResult = (command) => command.executable === "powershell.exe" && !command.args.at(-1).includes("Get-StartApps");
+
+function openWindow(code) {
+  const encoded = Buffer.from(code, "utf16le").toString("base64");
+  start("powershell.exe", ["-NoProfile", "-Command",
+    `Start-Process powershell -WindowStyle Normal -ArgumentList '-NoExit','-NoProfile','-EncodedCommand','${encoded}'`]);
+}
+
+// Ruth prints these; collect the text and show it in a window
+const ruthReports = ["show tasks", "due tasks", "server status"];
+
 let ruthBusy = false;
 let ruthAnswer = null; // set while Ruth waits for yes or no
 const voiceRl = {
   question: (text) => new Promise((resolve) => {
     console.log(text.replace(/\(yes\/no\): ?/, '(say "Manoj confirm" or "Manoj cancel")'));
-    show('"Manoj confirm" cheppandi');
-    const timer = setTimeout(() => ruthAnswer?.("no"), 20000);
+    show(`${text.replace(/\(yes\/no\): ?/, "")} | "Manoj confirm" cheppandi`, "ask");
+    const timer = setTimeout(() => ruthAnswer?.("no"), 30000);
     ruthAnswer = (answer) => {
       clearTimeout(timer);
       ruthAnswer = null;
@@ -203,7 +308,19 @@ async function runRuth(name) {
     const file = fs.readdirSync(src).map((dir) => path.join(src, dir, "execute.js")).find((f) => fs.existsSync(f));
     if (!file) throw new Error("execute.js not found under " + src);
     const { executeCommand } = await import(pathToFileURL(file).href);
-    await executeCommand(name, voiceRl);
+    const lines = [];
+    const original = console.log;
+    if (ruthReports.includes(name)) console.log = (...parts) => lines.push(parts.join(" "));
+    try {
+      await executeCommand(name, voiceRl);
+    } finally {
+      console.log = original;
+    }
+    if (ruthReports.includes(name)) {
+      const report = path.join(os.tmpdir(), "manoj-report.txt");
+      fs.writeFileSync(report, lines.join("\r\n"), "utf8");
+      openWindow(`Get-Content -Encoding UTF8 -LiteralPath '${report.replaceAll("'", "''")}'`);
+    }
   } catch (error) {
     console.log("Ruth error:", error.message);
     show("Ruth error");
@@ -214,6 +331,7 @@ async function runRuth(name) {
 
 function run(name) {
   console.log(`\n> ${name}`);
+  if (tools[name]) return tools[name]();
   if (answers[name]) return answers[name]();
   if (ruthCommands.includes(name)) return runRuth(name);
   if (windowCommands[name]) return start(...windowCommands[name]);
@@ -224,67 +342,452 @@ function run(name) {
     if (typeof action === "function") return action();
     return start(...action);
   }
-  if (newWindow.includes(name)) {
-    const args = command.executable === "powershell.exe" ? ["-NoExit", ...command.args] : command.args;
-    return start(command.executable, args, { detached: true, stdio: "ignore" });
-  }
+  if (name === "open command prompt") return start("powershell.exe", ["-NoProfile", "-Command", "Start-Process cmd"]);
+  if (name === "open powershell") return start("powershell.exe", ["-NoProfile", "-Command", "Start-Process powershell"]);
+  if (showsResult(command) && !noOutput.includes(name)) return openWindow(command.args.at(-1));
   // "cursor" is a .cmd file on Windows, so it has to go through cmd.exe
   if (command.executable === "cursor") return start("cmd.exe", ["/c", "cursor", ...command.args]);
   start(command.executable, command.args);
 }
 
+// ---------- Understanding sentences, laptop reports ----------
+const sh = (cmd, args, cwd) => new Promise((resolve) =>
+  execFile(cmd, args, { cwd, encoding: "utf8", maxBuffer: 1 << 25, windowsHide: true },
+    (error, stdout, stderr) => resolve({ ok: !error, out: (stdout || "").trim(), err: (stderr || error?.message || "").trim() })));
+const ps = (code) => sh("powershell.exe", ["-NoProfile", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + code]);
+const quote = (text) => `'${String(text).replaceAll("'", "''")}'`;
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Spoken names are rarely spelled exactly: ignore case, spaces, "h" and doubled letters
+const loose = (text) => String(text).toLowerCase().replace(/[^a-z0-9]/g, "").replace(/h/g, "").replace(/(.)\1+/g, "$1");
+
+function clean(sentence) {
+  return sentence.toLowerCase()
+    .replace(/[,!?]/g, " ").replace(/\.(\s|$)/g, "$1")
+    .replace(/\bv ?s ?code\b/g, "vs code").replace(/\bget ?bash\b|\bgitbash\b/g, "git bash")
+    .replace(/\bget (status|add|commit|push|pull|log|diff)\b/g, "git $1")
+    .replace(/\bmaximi[sz]e\b|\bmaximi[sx]e?\b|\bmaxinami[sx]e?\b/g, "maximize")
+    .replace(/\bminimi[sz]e\b/g, "minimize")
+    .replace(/^\s*(please |can you |could you |okay |ok |now |then |i )+/, "")
+    .replace(/\s+(please|now)\s*$/, "")
+    .replace(/\s+/g, " ").trim();
+}
+
+const numberWords = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+const toNumber = (word) => numberWords.indexOf(word) + 1 || Number(word) || 0;
+
+const skipFolders = new Set(["node_modules", "$recycle.bin", "system volume information", "windows", "appdata", ".git", "programdata"]);
+
+async function findPaths(name, roots, kind = "any", limit = 20000 * 10) {
+  const wanted = loose(name);
+  if (!wanted) return [];
+  const matches = [];
+  const queue = roots.map((dir) => [dir, 0]);
+  for (let i = 0, seen = 0; i < queue.length && seen < limit && matches.length < 200; i++) {
+    const [dir, depth] = queue[i];
+    let entries = [];
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      seen++;
+      if (skipFolders.has(entry.name.toLowerCase())) continue;
+      const full = path.join(dir, entry.name);
+      const folder = entry.isDirectory();
+      const bare = loose(folder ? entry.name : path.parse(entry.name).name);
+      if ((kind === "any" || (kind === "folder") === folder) && bare.includes(wanted)) {
+        matches.push({ full, folder, depth, exact: bare === wanted });
+      }
+      if (folder && depth < 8) queue.push([full, depth + 1]);
+    }
+  }
+  return matches.sort((a, b) => b.exact - a.exact || b.folder - a.folder || a.depth - b.depth).slice(0, 9);
+}
+
+// A commit message made from what changed
+function commitMessage(nameStatus) {
+  const groups = { Add: [], Update: [], Remove: [], Rename: [] };
+  const kinds = { A: "Add", M: "Update", D: "Remove", R: "Rename" };
+  for (const line of nameStatus.split("\n").filter(Boolean)) {
+    const parts = line.split("\t");
+    (groups[kinds[parts[0][0]]] ?? groups.Update).push(path.posix.basename(parts.at(-1)));
+  }
+  return Object.entries(groups).filter(([, files]) => files.length)
+    .map(([verb, files]) => `${verb} ${files.slice(0, 3).join(", ")}${files.length > 3 ? ` and ${files.length - 3} more` : ""}`)
+    .join("; ");
+}
+
+const secret = /(^|\/)(\.env(\..+)?|id_rsa|.*\.(pem|key|pfx)|credentials\.json|secrets?\.json)$/i;
+
+function createBrain(io) {
+  // io: show, report, keys, windows, open, openFile, known, run, confirm, note, task, youtubeSearch, searchRoots
+  let current = null;   // last folder or file found/opened; "it" and "this folder" mean this
+  let opened = null;    // last window opened, for "close it"
+  let results = [];
+
+  const isFolder = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+  const folderOf = (p) => (isFolder(p) ? p : path.dirname(p));
+
+  async function find(name, drive, kind) {
+    const roots = drive ? [`${drive.toUpperCase()}:\\`] : io.searchRoots();
+    io.show(`Vethukuthunnanu: ${name}${drive ? ` (${drive.toUpperCase()} drive)` : ""}`, "work");
+    results = await findPaths(name, roots, kind);
+    if (!results.length) return io.show(`"${name}" dorakaledu`, "error");
+    current = results[0].full;
+    io.found(results.map((r) => r.full)); // "open two" works on this list too
+    const what = results[0].folder ? "Folder" : "File";
+    io.show(`${what} dorikindi: ${current}`, "done");
+    if (results.length > 1) io.report(["Matches:", "", ...results.map((r, i) => `${i + 1}. ${r.full}`), "", 'Say "Manoj select two", or "Manoj open it in VS Code"']);
+  }
+
+  function open(target, app) {
+    if (!target) return io.show("Mundu folder leda file find cheyyandi", "error");
+    const folder = app ? (app === "vs code" ? target : folderOf(target)) : target;
+    const base = path.basename(folder) || folder;
+    if (app === "vs code") {
+      io.open("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", `code ${quote(folder)}`]);
+      opened = `${escapeRegex(base)}.*Visual Studio Code`;
+    } else if (app === "git bash") {
+      const bash = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], `${process.env.LOCALAPPDATA}\\Programs`]
+        .map((root) => `${root}\\Git\\git-bash.exe`).find((f) => fs.existsSync(f));
+      if (!bash) return io.show("Git Bash dorakaledu", "error");
+      io.open(bash, [`--cd=${folder}`], { detached: true });
+      opened = escapeRegex(base);
+    } else if (isFolder(folder)) {
+      io.open("explorer.exe", [folder]);
+      opened = `^${escapeRegex(base)}`;
+    } else {
+      io.openFile(folder);
+      opened = escapeRegex(base);
+    }
+    current = target;
+    io.show(`Open chesthunnanu: ${base}${app ? ` (${app})` : ""}`, "done");
+  }
+
+  async function repo() {
+    const top = await sh("git", ["rev-parse", "--show-toplevel"], current ? folderOf(current) : process.cwd());
+    if (!top.ok) { io.show("Ee folder git project kaadu", "error"); return null; }
+    return path.normalize(top.out);
+  }
+
+  async function git(action, message) {
+    const dir = await repo();
+    if (!dir) return false;
+    const name = path.basename(dir);
+    const run = (...args) => sh("git", args, dir);
+    const fail = (result) => { io.show(`git error: ${result.err.split("\n").at(-1)}`, "error"); return false; };
+
+    if (action === "status") {
+      const result = await run("status");
+      io.report([`Project: ${dir}`, "", ...result.out.split("\n")]);
+      return result.ok;
+    }
+    if (action === "add") {
+      const changed = (await run("status", "--porcelain", "-uall")).out.split("\n").map((l) => l.slice(3).trim());
+      const risky = changed.filter((f) => secret.test(f));
+      if (risky.length) {
+        io.show(`Aapesanu: ${risky[0]} lo passwords/keys undochu. .gitignore lo pettandi`, "error");
+        return false;
+      }
+      const result = await run("add", ".");
+      if (!result.ok) return fail(result);
+      io.show(`git add ayyindi (${name})`, "done");
+      return true;
+    }
+    if (action === "commit") {
+      const staged = (await run("diff", "--cached", "--name-status")).out;
+      if (!staged) { io.show("Commit cheyyadaniki emi ledu (mundu git add)", "error"); return false; }
+      const text = message || commitMessage(staged);
+      if (!(await io.confirm(`Commit (${name}): "${text}"`))) return false;
+      const result = await run("commit", "-m", text);
+      if (!result.ok) return fail(result);
+      io.show(`Commit ayyindi: ${text}`, "done");
+      return true;
+    }
+    if (action === "push") {
+      const branch = (await run("branch", "--show-current")).out;
+      if (!branch) { io.show("Branch kanipinchaledu", "error"); return false; }
+      if (!(await io.confirm(`Push: ${name} -> ${branch}`))) return false;
+      io.show(`Push avuthundi: ${branch}`, "work");
+      const result = await run("push", "-u", "origin", branch);
+      if (!result.ok) return fail(result);
+      io.show(`Push ayyindi: ${branch}`, "done");
+      return true;
+    }
+    if (action === "pull" || action === "log" || action === "diff") {
+      if (action === "pull" && !(await io.confirm(`Pull: ${name}`))) return false;
+      const result = await run(...(action === "log" ? ["log", "--oneline", "-20"] : [action === "diff" ? "diff" : "pull", ...(action === "diff" ? ["--stat"] : [])]));
+      io.report([`git ${action} (${name})`, "", ...(result.out || result.err || "No changes").split("\n")]);
+      return result.ok;
+    }
+  }
+
+  async function google(question) {
+    io.show(`Google: ${question}`, "work");
+    io.open("rundll32.exe", ["url.dll,FileProtocolHandler", "https://www.google.com/search?q=" + encodeURIComponent(question)]);
+    try {
+      const response = await fetch("https://html.duckduckgo.com/html/?q=" + encodeURIComponent(question),
+        { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(8000) });
+      const html = await response.text();
+      const plain = (s) => s.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&#x27;|&#39;/g, "'").replace(/&quot;/g, '"').trim();
+      const titles = [...html.matchAll(/class="result__a"[^>]*>([\s\S]*?)<\/a>/g)].map((m) => plain(m[1]));
+      const notes = [...html.matchAll(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g)].map((m) => plain(m[1]));
+      if (!notes.length) return io.show("Google browser lo open chesanu", "done");
+      io.report([`Search: ${question}`, "", ...notes.slice(0, 4).flatMap((n, i) => [`${i + 1}. ${titles[i] ?? ""}`, `   ${n}`, ""])]);
+      io.show(notes[0], "done");
+    } catch {
+      io.show("Google browser lo open chesanu (summary raaledu)", "done");
+    }
+  }
+
+  // ---------- Laptop reports ----------
+  async function batteryInfo() {
+    const now = await ps("$b = Get-CimInstance Win32_Battery | Select-Object -First 1; if ($b) { \"$($b.EstimatedChargeRemaining) $($b.BatteryStatus)\" }");
+    const [level, status] = now.out.split(" ").map(Number);
+    return Number.isFinite(level) && now.out ? { level, charging: status !== 1 } : null;
+  }
+
+  async function batteryReport() {
+    const info = await batteryInfo();
+    if (!info) return io.show("Battery samacharam dorakaledu", "error");
+    const file = path.join(os.tmpdir(), "manoj-battery.xml");
+    await sh("powercfg.exe", ["/batteryreport", "/xml", "/output", file]);
+    const lines = [`Charge: ${info.level}% (${info.charging ? "plugged in" : "on battery"})`];
+    try {
+      const xml = fs.readFileSync(file, "utf8");
+      const full = Number(xml.match(/<FullChargeCapacity>(\d+)/)?.[1]);
+      const design = Number(xml.match(/<DesignCapacity>(\d+)/)?.[1]);
+      if (full && design) {
+        lines.push(`Battery health: ${Math.round((full / design) * 100)}%`, `Full charge: ${full} mWh`, `Kothadi ga unnappudu: ${design} mWh`);
+      }
+    } catch {}
+    io.show(lines.slice(0, 2).join(" | "), "done");
+    io.report(["BATTERY REPORT", "", ...lines]);
+  }
+
+  async function drives() {
+    const result = await ps("Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { \"$($_.DeviceID) $($_.Size) $($_.FreeSpace)\" }");
+    return result.out.split(/\r?\n/).map((line) => {
+      const [name, size, free] = line.split(" ");
+      return { name, size: Number(size), free: Number(free) };
+    }).filter((d) => d.size);
+  }
+  const gb = (bytes) => bytes >= 1e9 ? (bytes / 1024 ** 3).toFixed(1) + " GB" : (bytes / 1024 ** 2).toFixed(1) + " MB";
+  const driveLine = (d) => `${d.name}  ${gb(d.free)} free / ${gb(d.size)}  (${Math.round((1 - d.free / d.size) * 100)}% full)`;
+
+  async function driveReport() {
+    const list = await drives();
+    if (!list.length) return io.show("Drive samacharam dorakaledu", "error");
+    io.report(["DRIVES", "", ...list.map(driveLine)]);
+  }
+
+  // Watches battery, drives and the Downloads folder
+  function monitor(downloads = path.join(os.homedir(), "Downloads")) {
+    let batteryTold = false;
+    const fullTold = new Set();
+    const list = () => { try { return fs.readdirSync(downloads); } catch { return []; } };
+    const seen = new Set(list());
+    const sizes = new Map();
+    const checkPower = async () => {
+      const info = await batteryInfo();
+      if (info && info.level <= 40 && !batteryTold) { batteryTold = true; await batteryReport(); }
+      if (info && info.level > 45) batteryTold = false;
+      for (const d of await drives()) {
+        if (d.free / d.size < 0.1 && !fullTold.has(d.name)) {
+          fullTold.add(d.name);
+          io.show(`Warning: ${d.name} drive nindipothundi, ${gb(d.free)} matrame undi`, "error");
+        }
+      }
+    };
+    const checkDownloads = async () => {
+      for (const name of list()) {
+        if (seen.has(name) || /\.(tmp|crdownload|part|partial)$/i.test(name)) continue;
+        let stat;
+        try { stat = fs.statSync(path.join(downloads, name)); } catch { continue; }
+        if (sizes.get(name) !== stat.size) { sizes.set(name, stat.size); continue; } // still growing
+        seen.add(name);
+        const drive = path.parse(downloads).root.slice(0, 2);
+        const d = (await drives()).find((x) => x.name.toLowerCase() === drive.toLowerCase());
+        io.show(`Download ayyindi: ${name} (${gb(stat.size)}) | ${downloads}${d ? ` | ${drive} lo ${gb(d.free)} free` : ""}`, "done");
+      }
+    };
+    checkPower();
+    setInterval(checkPower, 60000).unref();
+    setInterval(checkDownloads, 5000).unref();
+    return { checkDownloads };
+  }
+
+  // ---------- Understanding the sentence ----------
+  const keyRules = [
+    [/^(switch |go )?(to )?(the )?next tab$/, "ctrl+tab"],
+    [/^(switch |go )?(to )?(the )?(previous|last) tab$/, "ctrl+shift+tab"],
+    [/^(switch|change) tabs?$/, "ctrl+tab"],
+    [/^(open )?(a )?new tab$/, "ctrl+t"],
+    [/^close (the |this )?tab$/, "ctrl+w"],
+    [/^maximize( (the |this )?(window|screen|it|all))?$/, "win+up"],
+    [/^copy( (it|this|that|the (text|matter)|matter))?$/, "ctrl+c"],
+    [/^paste( (it|this|that|here|the (text|matter)|matter))?$/, "ctrl+v"],
+    [/^cut( (it|this|that))?$/, "ctrl+x"],
+    [/^select (all|everything)( (the )?(text|matter))?$/, "ctrl+a"],
+  ];
+
+  const rules = [
+    [/^(?:go|switch|move) to (?:the )?tab (?:number )?(\w+)$|^(?:open )?tab (?:number )?(\w+)$/, (m) => {
+      const n = toNumber(m[1] || m[2]);
+      return n ? io.keys(`ctrl+${n}`) : "skip";
+    }],
+    [/^(?:search|find) (?:in )?(?:the )?tabs? (?:for )?(.+)$|^(?:switch|go) to (?:the )?(.+?) tab$/, (m) => io.windows("-Action", "keys", "-Keys", "tabsearch", "-Text", m[1] || m[2])],
+    [/^(?:page )?scroll (up|down)(?: (?:the )?page)?( more| a lot| fast)?$|^(?:page )?(up|down) scroll$/, (m) => io.windows("-Action", "wheel", "-Keys", `${m[1] || m[3]}${m[2] ? "*15" : "*5"}`)],
+    [/^(?:go to|open|change to) (?:the )?([a-z]) drive$|^open (?:drive )?([a-z]) drive$/, (m) => {
+      const root = `${(m[1] || m[2]).toUpperCase()}:\\`;
+      if (!fs.existsSync(root)) return io.show(`${root} drive ledu`, "error");
+      return open(root);
+    }],
+    [/^(?:(?:go to|open|in) (?:the )?([a-z]) drive (?:and )?)?(?:find|search for|locate|look for) (?:the |my |a )?(?:(?:file|folder) (?:named |called )?)?(.+?)(?: (file|folder|project))?(?: in (?:the )?([a-z]) drive)?$/, (m) =>
+      find(m[2], m[1] || m[4], m[3] === "folder" || m[3] === "project" ? "folder" : "any")],
+    [/^(?:select|number) (\w+)$/, (m) => {
+      const item = results[toNumber(m[1]) - 1];
+      if (!item) return io.show("Aa number list lo ledu", "error");
+      current = item.full;
+      io.show(`Select ayyindi: ${current}`, "done");
+    }],
+    [/^open (?:it|this|that|(?:this|that|the) (?:folder|file|project))?(?: ?(?:in|with) )?(vs code|git bash)?$/, (m) => open(current, m[1])],
+    [/^open (?:the )?(.+?) (?:in|with) (vs code|git bash)$/, async (m) => { await find(m[1].replace(/ (folder|project)$/, ""), null, "folder"); if (results.length) open(current, m[2]); }],
+    [/^close (?:it|this|that|(?:this|that|the) (?:folder|file|project|window))$/, () => {
+      if (!opened) return io.keys("ctrl+w");
+      io.windows("-Action", "close", "-Title", opened);
+      opened = null;
+      io.show("Close chesanu", "done");
+    }],
+    [/^git add(?: (?:dot|\.|all))?(?: and)? (?:git )?commit(?: and)? (?:git )?push.*$|^(?:save|push) (?:everything )?to git$/, async () => (await git("add")) && (await git("commit")) && git("push")],
+    [/^git commit(?: (?:-m|with message|message|as) (.+))?$/, (m) => git("commit", m[1])],
+    [/^git (status|add|push|pull|log|diff)(?: .*)?$/, (m) => git(m[1])],
+    [/^(?:open )?google (?:and )?(?:find|search(?: for)?|tell me)(?: me)? (.+)$|^(?:search|find) (?:in |on )?google (?:for )?(.+)$|^(?:what|who|when|where|how) .+$/, (m) => google(m[1] || m[2] || m[0])],
+    [/^(?:search )?youtube (?:search )?(?:for )?(.+)$|^search (.+) (?:in|on) youtube$/, (m) => io.youtubeSearch(m[1] || m[2])],
+    [/^(?:take|write) (?:a )?note (.+)$/, (m) => io.note(m[1])],
+    [/^add (?:a )?task (.+)$/, (m) => io.task(m[1])],
+    [/^type (.+)$/, (m) => io.windows("-Action", "keys", "-Keys", "type", "-Text", m[1])],
+    [/^(?:show |check |tell me )?(?:my |the )?battery(?: (?:health|report|status|percentage))*$/, batteryReport],
+    [/^(?:show |check )?(?:my |the )?(?:drives?|disk|storage|space)(?: (?:report|status|space))?$/, driveReport],
+  ];
+
+  async function handle(sentence, named = true) {
+    const text = clean(sentence);
+    if (!text) return;
+    const key = keyRules.find(([pattern]) => pattern.test(text));
+    if (key) { io.awake(); io.show(text, "done"); return io.keys(key[1]); }
+    // Whisper spells freely ("chat GPT", "5 minutes"), so compare without spaces and with number words
+    const spelled = (t) => t.replace(/\b(1|2|3|4|5|6|7|8|9|10|15|30)\b(?= minutes| hour|$)/g,
+      (n) => ({ 10: "ten", 15: "fifteen", 30: "thirty" })[n] ?? numberWords[n - 1]);
+    const squash = (t) => t.replace(/[^a-z0-9]/g, "");
+    const plain = text.replace(/\b(the|my|a|an)\b /g, "");
+    const forms = [text, spelled(text), plain, spelled(plain), plain.replace(/^(launch|start) /, "open ")];
+    const older = () => {
+      for (const form of forms) {
+        const found = io.names().find((n) => n === form) ?? io.names().find((n) => squash(n) === squash(form));
+        if (found) return found;
+      }
+    };
+    const runOlder = (name) => { opened = null; io.awake(); return io.run(name); };
+    if (!text.startsWith("git ") && !/^close (it|this)$/.test(text) && older()) return runOlder(older());
+    const two = text.match(/^(git status|git add(?: all)?) (?:and|then) (git .+)$/);
+    if (two && !/commit.*push/.test(two[2])) { await handle(two[1], named); return handle(two[2], named); }
+    for (const [pattern, action] of rules) {
+      const match = text.match(pattern);
+      // without "Manoj", ignore things a video could easily say
+      if (match && !named && /^(who|what|when|where|how|type) /.test(text)) return;
+      if (match) io.awake();
+      if (match && (await action(match)) !== "skip") return;
+    }
+    if (older()) return runOlder(older());
+    if (named) io.show(`Ardham kaledu: "${text}"`, "error");
+  }
+
+  return { handle, monitor, batteryReport };
+}
+
 // ---------- Listening ----------
-const known = (name) => commands[name] || windowCommands[name] || openApp[name] || answers[name] || ruthCommands.includes(name);
+const known = (name) => Boolean(tools[name] || commands[name] || windowCommands[name] || openApp[name] || answers[name]
+  || aliases[name] || ruthCommands.includes(name));
 
-const phrases = [
-  ...Object.keys(commands).filter((n) => !needsName.includes(n) && !unspoken.includes(n)),
-  ...Object.keys(aliases), ...Object.keys(windowCommands), ...Object.keys(answers), ...ruthCommands,
-  "confirm", "cancel", "stop listening", ...Object.keys(searches),
-];
-const quiet = new Set(extraPhrases);
-const phraseFile = path.join(os.tmpdir(), "manoj-phrases.json");
-fs.writeFileSync(phraseFile, JSON.stringify({
-  phrases: [...new Set(phrases.filter((p) => !quiet.has(p)))],
-  extra: [...quiet],
-}));
-
-const listener = spawn("python", ["-u", path.join(here, "listen.py")], {
-  env: { ...process.env, VOICE_SEARCHES: Object.keys(searches).join("|"), VOICE_PHRASE_FILE: phraseFile, VOICE_RISKY: risky.join("|") },
-  stdio: ["pipe", "pipe", "inherit"],
+const brain = createBrain({
+  show,
+  report: showText,
+  keys: (combo) => start(...keys(combo)),
+  windows: (...args) => start(...script(...args)),
+  open: (executable, args, options) => start(executable, args, options),
+  openFile,
+  names: () => [...new Set([...Object.keys(tools), ...Object.keys(commands), ...Object.keys(windowCommands),
+    ...Object.keys(openApp), ...Object.keys(answers), ...Object.keys(aliases), ...ruthCommands])]
+    .filter((name) => !needsName.includes(name)),
+  found: (list) => { found = list; },
+  awake: () => show("", "awake"),
+  run: (name) => perform(aliases[name] ?? name),
+  confirm: async (text) => (await voiceRl.question(text)) === "yes",
+  note: takeNote,
+  task: addTask,
+  youtubeSearch: (words) => search("search youtube", words),
+  searchRoots: () => [...fileFolders, ..."DEFGHIJKLMNOPQRSTUVWXYZAB".split("").map((l) => `${l}:\\`).filter((d) => fs.existsSync(d))],
 });
+
+const listener = spawn("python", ["-u", path.join(here, "listen.py")], { stdio: ["pipe", "pipe", "inherit"] });
 listener.stdin.on("error", () => {});
 
 let pending = null;
 let pendingAt = 0;
 
+function perform(name) {
+  if (!risky.includes(name)) {
+    pending = null;
+    show(name);
+    return run(name);
+  }
+  pending = name;
+  pendingAt = Date.now();
+  show(`${name}: "Manoj confirm" cheppandi`, "ask");
+}
+
+let waitingFor = null; // "search youtube", "find file" ... : the next sentence is the words
+let waitingUntil = 0;
+
+async function heard(sentence, named) {
+  const text = clean(sentence);
+  if (waitingFor && Date.now() < waitingUntil) {
+    const command = waitingFor;
+    waitingFor = null;
+    if (text === "cancel") return show("Cancel ayyindi");
+    show("", "awake");
+    return search(command, sentence.replace(/[.!?]+$/, ""));
+  }
+  if (searches[text] || dictation[text]) {
+    waitingFor = text;
+    waitingUntil = Date.now() + 15000;
+    return show("Cheppandi...", "listen");
+  }
+  if (text === "stop listening") return listener.kill();
+  if (/^(confirm|yes confirm|cancel)$/.test(text)) {
+    if (!named) return show('"Manoj confirm" ani cheppandi', "ask");
+    const yes = text !== "cancel";
+    if (ruthAnswer) return ruthAnswer(yes ? "yes" : "no");
+    const waiting = pending && Date.now() - pendingAt < 30000 ? pending : null;
+    pending = null;
+    if (!waiting) return show("Confirm cheyyadaniki emi ledu", "error");
+    return yes ? run(waiting) : show("Cancel ayyindi");
+  }
+  await brain.handle(sentence, named);
+}
+
 readline.createInterface({ input: listener.stdout }).on("line", (line) => {
   if (line === "READY") {
+    brain.monitor();
     return console.log('Listening. Say "Manoj".');
   }
-  if (line.startsWith("query:")) {
-    const [, command, words] = line.trim().split(":");
-    return search(command, words);
+  const said = line.match(/^(task|more):(.*)$/); // "more": said without "Manoj", soon after a command
+  if (said) {
+    heard(said[2], said[1] === "task").catch((error) => {
+      console.log("Error:", error.stack);
+      show("Error: " + error.message, "error");
+    });
   }
-  let name = line.trim();
-  name = aliases[name] ?? name;
-
-  if (name === "stop listening") return listener.kill();
-  if (name === "confirm" || name === "cancel") {
-    if (ruthAnswer) return ruthAnswer(name === "confirm" ? "yes" : "no");
-    const waiting = pending && Date.now() - pendingAt < 20000 ? pending : null;
-    pending = null;
-    if (!waiting) return console.log("Nothing to confirm.");
-    return name === "confirm" ? run(waiting) : console.log("Cancelled.");
-  }
-  if (!known(name)) return;
-  if (risky.includes(name)) {
-    pending = name;
-    pendingAt = Date.now();
-    return console.log(`\n"${name}": say "Manoj confirm" or "Manoj cancel".`);
-  }
-  pending = null;
-  run(name);
 });
 
 listener.on("error", (error) => console.log("Could not start the listener:", error.message));
-listener.on("exit", () => console.log("Stopped listening."));
+listener.on("exit", () => { console.log("Stopped listening."); process.exit(0); });
