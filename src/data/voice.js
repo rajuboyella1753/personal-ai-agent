@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { commands } from "./registry.js";
 
 const here = import.meta.dirname;
@@ -23,7 +23,10 @@ const ruthCommands = ["start frontend", "start backend", "start both", "stop fro
 
 // Manoj stays silent; messages appear in his window
 // state: "work", "done", "error" or "ask" (sets the colour of the card)
-const show = (text, state = "done") => listener.stdin.write(`${state}|${String(text).replace(/\s+/g, " ")}\n`);
+const show = (text, state = "done") => {
+  if (state !== "awake") console.log(`   [${state}] ${text}`); // so the log shows what happened
+  listener.stdin.write(`${state}|${String(text).replace(/\s+/g, " ")}\n`);
+};
 
 // ---------- Windows: app windows and keys ----------
 const script = (...args) => ["powershell.exe",
@@ -103,6 +106,7 @@ function installedApps() {
 
 const openApp = {};
 const extraPhrases = []; // from the Start menu; silently skipped if not speakable
+console.log("1/3 Reading installed apps...");
 for (const app of installedApps()) {
   const name = String(app.Name).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   if (!name || name.split(" ").length > 4 || /uninstall|readme|help|documentation/.test(name)) continue;
@@ -252,6 +256,13 @@ numbers.forEach((word, i) => { tools[`open ${word}`] = () => openFile(found[i]);
 
 // Commands that take the next sentence you say
 const dictation = { "find file": findFile, "take note": takeNote, "add task": addTask };
+for (const say of ["type", "type this", "type this one", "type it", "type that"]) dictation[say] = typeText;
+
+// Pastes into whatever input box has the cursor
+function typeText(words) {
+  start(...script("-Action", "keys", "-Keys", "type", "-Text", words));
+  show(`Type chesanu: ${words} ("send it" ante pampistanu)`);
+}
 
 // ---------- Running things ----------
 const system = {
@@ -346,6 +357,8 @@ function run(name) {
   if (name === "open powershell") return start("powershell.exe", ["-NoProfile", "-Command", "Start-Process powershell"]);
   if (showsResult(command) && !noOutput.includes(name)) return openWindow(command.args.at(-1));
   // "cursor" is a .cmd file on Windows, so it has to go through cmd.exe
+  // VS Code prints its own logs; keep them out of this window
+  if (command.executable === "code") return start("cmd.exe", ["/c", "code", ...command.args], { stdio: "ignore" });
   if (command.executable === "cursor") return start("cmd.exe", ["/c", "cursor", ...command.args]);
   start(command.executable, command.args);
 }
@@ -443,7 +456,9 @@ function createBrain(io) {
     const folder = app ? (app === "vs code" ? target : folderOf(target)) : target;
     const base = path.basename(folder) || folder;
     if (app === "vs code") {
-      io.open("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", `code ${quote(folder)}`]);
+      const target = folder.endsWith("\\") ? folder + "." : folder; // "B:\" would break the quotes
+      io.open("powershell.exe", ["-NoProfile", "-Command",
+        `Start-Process code -ArgumentList ${quote(`"${target}"`)} -WindowStyle Hidden`]);
       opened = `${escapeRegex(base)}.*Visual Studio Code`;
     } else if (app === "git bash") {
       const bash = [process.env.ProgramFiles, process.env["ProgramFiles(x86)"], `${process.env.LOCALAPPDATA}\\Programs`]
@@ -462,9 +477,39 @@ function createBrain(io) {
     io.show(`Open chesthunnanu: ${base}${app ? ` (${app})` : ""}`, "done");
   }
 
+  // The project open in the window you are looking at (VS Code or Git Bash)
+  async function frontFolder() {
+    const title = await io.frontTitle();
+    const bash = title.match(/^(?:MINGW(?:64|32)|MSYS):\/([a-z])(\/.*)?$/i);
+    if (bash) return { path: path.normalize(`${bash[1].toUpperCase()}:${bash[2] || "/"}`) };
+    const editor = title.match(/^(.*?)(?: - )?(Visual Studio Code|Cursor)(?: \[Administrator\])?$/);
+    if (!editor || !editor[1]) return null;
+    const name = editor[1].split(" - ").at(-1).replace(/^● /, "");
+    const store = path.join(io.appData(), editor[2] === "Cursor" ? "Cursor" : "Code", "User", "workspaceStorage");
+    const seen = [];
+    let ids = [];
+    try { ids = fs.readdirSync(store); } catch {}
+    for (const id of ids) {
+      try {
+        const info = path.join(store, id, "workspace.json");
+        const folder = fileURLToPath(JSON.parse(fs.readFileSync(info, "utf8")).folder);
+        if (path.basename(folder) !== name || !fs.existsSync(folder)) continue;
+        const used = path.join(store, id, "state.vscdb"); // changes while you work there
+        seen.push({ folder, time: fs.statSync(fs.existsSync(used) ? used : info).mtimeMs });
+      } catch {}
+    }
+    seen.sort((a, b) => b.time - a.time);
+    return seen.length ? { path: seen[0].folder } : { unknown: name };
+  }
+
   async function repo() {
-    const top = await sh("git", ["rev-parse", "--show-toplevel"], current ? folderOf(current) : process.cwd());
-    if (!top.ok) { io.show("Ee folder git project kaadu", "error"); return null; }
+    const front = await frontFolder();
+    // never fall back to some other project while you are looking at this one
+    if (front?.unknown) { io.show(`VS Code lo "${front.unknown}" folder path dorakaledu`, "error"); return null; }
+    if (front) current = front.path;
+    const where = current ? folderOf(current) : process.cwd();
+    const top = await sh("git", ["rev-parse", "--show-toplevel"], where);
+    if (!top.ok) { io.show(`"${path.basename(where)}" git project kaadu`, "error"); return null; }
     return path.normalize(top.out);
   }
 
@@ -559,8 +604,9 @@ function createBrain(io) {
         lines.push(`Battery health: ${Math.round((full / design) * 100)}%`, `Full charge: ${full} mWh`, `Kothadi ga unnappudu: ${design} mWh`);
       }
     } catch {}
-    io.show(lines.slice(0, 2).join(" | "), "done");
-    io.report(["BATTERY REPORT", "", ...lines]);
+    // a small picture card beside the icon for 3 seconds, no window
+    const health = lines.find((l) => l.startsWith("Battery health"));
+    io.show(`${info.level}|Battery ${info.level}%${info.charging ? " (charging)" : ""}${health ? `. Health ${health.split(": ")[1]}` : ""}`, "battery");
   }
 
   async function drives() {
@@ -581,15 +627,16 @@ function createBrain(io) {
 
   // Watches battery, drives and the Downloads folder
   function monitor(downloads = path.join(os.homedir(), "Downloads")) {
-    let batteryTold = false;
+    let batteryTold = 100; // lowest warning step already shown
     const fullTold = new Set();
     const list = () => { try { return fs.readdirSync(downloads); } catch { return []; } };
     const seen = new Set(list());
     const sizes = new Map();
     const checkPower = async () => {
       const info = await batteryInfo();
-      if (info && info.level <= 40 && !batteryTold) { batteryTold = true; await batteryReport(); }
-      if (info && info.level > 45) batteryTold = false;
+      const step = info && [20, 30, 40].find((limit) => info.level <= limit);
+      if (info && (info.charging || info.level > 40)) batteryTold = 100;
+      else if (step && step < batteryTold) { batteryTold = step; await batteryReport(); }
       for (const d of await drives()) {
         if (d.free / d.size < 0.1 && !fullTold.has(d.name)) {
           fullTold.add(d.name);
@@ -617,6 +664,7 @@ function createBrain(io) {
 
   // ---------- Understanding the sentence ----------
   const keyRules = [
+    [/^(send|send it|send (this|that|the)( message)?|send message|submit( it)?)$/, "enter"],
     // "close this" = whatever window is in front ("close it" = what Manoj opened)
     [/^close (this|(this |the )?(window|screen|app)|this (one|folder|file|project|page))( on (the )?screen)?$/, "alt+f4"],
     [/^(switch |go )?(to )?(the )?next tab$/, "ctrl+tab"],
@@ -666,7 +714,7 @@ function createBrain(io) {
     [/^(?:search )?youtube (?:search )?(?:for )?(.+)$|^search (.+) (?:in|on) youtube$/, (m) => io.youtubeSearch(m[1] || m[2])],
     [/^(?:take|write) (?:a )?note (.+)$/, (m) => io.note(m[1])],
     [/^add (?:a )?task (.+)$/, (m) => io.task(m[1])],
-    [/^type (.+)$/, (m) => io.windows("-Action", "keys", "-Keys", "type", "-Text", m[1])],
+    [/^type .+$/, (m, said) => io.type(said.replace(/^.*?\btype\b\s*(?:this one\b|(?:this|that|it)\s*[,:])?[\s,:.]*/i, ""))],
     [/^(?:show |check |tell me )?(?:my |the )?battery(?: (?:health|report|status|percentage))*$/, batteryReport],
     [/^(?:show |check )?(?:my |the )?(?:drives?|disk|storage|space)(?: (?:report|status|space))?$/, driveReport],
   ];
@@ -674,6 +722,10 @@ function createBrain(io) {
   async function handle(sentence, named = true) {
     const text = clean(sentence);
     if (!text) return;
+    // these change things, and videos say them too: they need "Manoj"
+    if (!named && /^(open|close|type|send|submit|search|google|youtube)\b/.test(text)) {
+      return io.show(`"Manoj ${text}" ani cheppandi`, "ask");
+    }
     const key = keyRules.find(([pattern]) => pattern.test(text));
     if (key) { io.awake(); io.show(text, "done"); return io.keys(key[1]); }
     // Whisper spells freely ("chat GPT", "5 minutes"), so compare without spaces and with number words
@@ -689,15 +741,15 @@ function createBrain(io) {
       }
     };
     const runOlder = (name) => { opened = null; io.awake(); return io.run(name); };
-    if (!text.startsWith("git ") && !/^close (it|this)$/.test(text) && older()) return runOlder(older());
+    if (!text.startsWith("git ") && !/^scroll /.test(text) && !/^close (it|this)$/.test(text) && older()) return runOlder(older());
     const two = text.match(/^(git status|git add(?: all)?) (?:and|then) (git .+)$/);
     if (two && !/commit.*push/.test(two[2])) { await handle(two[1], named); return handle(two[2], named); }
     for (const [pattern, action] of rules) {
       const match = text.match(pattern);
       // without "Manoj", ignore things a video could easily say
-      if (match && !named && /^(who|what|when|where|how|type) /.test(text)) return;
+      if (match && !named && /^(who|what|when|where|how) /.test(text)) return;
       if (match) io.awake();
-      if (match && (await action(match)) !== "skip") return;
+      if (match && (await action(match, sentence)) !== "skip") return;
     }
     if (older()) return runOlder(older());
     if (named) io.show(`Ardham kaledu: "${text}"`, "error");
@@ -721,6 +773,9 @@ const brain = createBrain({
     ...Object.keys(openApp), ...Object.keys(answers), ...Object.keys(aliases), ...ruthCommands])]
     .filter((name) => !needsName.includes(name)),
   found: (list) => { found = list; },
+  type: typeText,
+  frontTitle: async () => (await sh(...script("-Action", "title"))).out,
+  appData: () => process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming"),
   awake: () => show("", "awake"),
   run: (name) => perform(aliases[name] ?? name),
   confirm: async (text) => (await voiceRl.question(text)) === "yes",
@@ -730,7 +785,25 @@ const brain = createBrain({
   searchRoots: () => [...fileFolders, ..."DEFGHIJKLMNOPQRSTUVWXYZAB".split("").map((l) => `${l}:\\`).filter((d) => fs.existsSync(d))],
 });
 
-const listener = spawn("python", ["-u", path.join(here, "listen.py")], { stdio: ["pipe", "pipe", "inherit"] });
+// The commands Vosk should recognise instantly
+const phrases = [
+  ...Object.keys(commands).filter((n) => !needsName.includes(n) && !unspoken.includes(n)),
+  ...Object.keys(aliases), ...Object.keys(windowCommands), ...Object.keys(answers), ...Object.keys(openApp),
+  ...ruthCommands, ...Object.keys(tools), ...Object.keys(searches), ...Object.keys(dictation),
+  "confirm", "cancel", "stop listening", "rest",
+  "git status", "git add", "git commit", "git push", "git pull", "git log", "git diff",
+  "maximize", "next tab", "previous tab", "new tab", "close tab", "copy", "paste", "select all",
+  "send it", "close this", "close it", "scroll down", "scroll up", "battery health", "drive space",
+  "open it in vs code", "open this folder in git bash", "open it in git bash", "open this folder in vs code",
+  ..."abcdefghijklmnopqrstuvwxyz".split("").filter((l) => fs.existsSync(`${l.toUpperCase()}:\\`)).map((l) => `open ${l} drive`),
+];
+const phraseFile = path.join(os.tmpdir(), "manoj-phrases.json");
+fs.writeFileSync(phraseFile, JSON.stringify([...new Set(phrases)]));
+
+const listener = spawn("python", ["-u", path.join(here, "listen.py")], {
+  env: { ...process.env, VOICE_PHRASE_FILE: phraseFile },
+  stdio: ["pipe", "pipe", "inherit"],
+});
 listener.stdin.on("error", () => {});
 
 let pending = null;
@@ -759,10 +832,10 @@ async function heard(sentence, named) {
     show("", "awake");
     return search(command, sentence.replace(/[.!?]+$/, ""));
   }
-  if (searches[text] || dictation[text]) {
+  if (named && (searches[text] || dictation[text])) {
     waitingFor = text;
     waitingUntil = Date.now() + 15000;
-    return show("Cheppandi...", "listen");
+    return show("Cheppandi...", "dictate");
   }
   if (text === "stop listening") return listener.kill();
   if (/^(confirm|yes confirm|cancel)$/.test(text)) {

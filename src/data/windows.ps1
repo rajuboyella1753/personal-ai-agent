@@ -41,6 +41,12 @@ if (Test-Path $dll) { Add-Type -Path $dll } else { Add-Type -TypeDefinition $sou
 
 $terminals = 'WindowsTerminal', 'conhost', 'powershell', 'pwsh', 'cmd'
 
+if ($Action -eq 'title') {   # which window is in front
+  [Console]::OutputEncoding = [Text.Encoding]::UTF8
+  [Win]::Text([Win]::GetForegroundWindow())
+  return
+}
+
 if ($Action -eq 'wheel') {   # turn the mouse wheel over the front window: scrolls any app
   $rect = New-Object 'Win+Rect'; $old = New-Object 'Win+Point'
   [void][Win]::GetWindowRect([Win]::GetForegroundWindow(), [ref]$rect)
