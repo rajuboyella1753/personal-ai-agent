@@ -102,6 +102,8 @@ body = tk.Frame(card, bg="#111827")
 body.pack(side="left", padx=10, pady=8)
 title = tk.Label(body, bg="#111827", fg="#22c55e", font=("Segoe UI Semibold", 9), anchor="w")
 title.pack(fill="x")
+said = tk.Label(body, bg="#111827", fg="#9ca3af", font=("Segoe UI", 9), wraplength=230, justify="left", anchor="w")
+said.pack(fill="x")          # what Manoj heard
 status = tk.Label(body, bg="#111827", fg="#f9fafb", font=("Segoe UI", 10), wraplength=230, justify="left", anchor="w")
 status.pack(fill="x")
 photo = None
@@ -148,6 +150,8 @@ def show(message, state="done"):
     badge.pack_forget()
     battery = state == "battery"
     if battery:
+        said.config(text="")
+    if battery:
         level, _, message = message.partition("|")
         badge_photo, colour = battery_picture(int(level))
         badge.config(image=badge_photo)
@@ -180,6 +184,13 @@ def animate():
 messages = queue.Queue()  # ("state", "text") for the card
 
 
+def show_heard(text):
+    global hide_at
+    said.config(text=text[:200])
+    card.pack(anchor="e", padx=8, pady=(4, 0))
+    hide_at = max(hide_at, time.time() + 9)
+
+
 def poll():
     global awake_until, dictate_until
     while not messages.empty():
@@ -187,6 +198,8 @@ def poll():
         if state == "awake":          # a command ran: count the 2 minutes again
             if time.time() < awake_until:
                 awake_until = time.time() + AWAKE
+        elif state == "heard":
+            show_heard(text)
         elif state == "quit":
             root.destroy()
             return
@@ -232,18 +245,24 @@ def heard(audio_bytes, result):
         awake_until = now + AWAKE
     if named and not say:
         free_until = now + 10
-        return show("Cheppu Raju", "listen")
+        messages.put(("heard", "Meeru: Manoj"))
+        return messages.put(("listen", "Cheppu Raju"))
     command = table.get(say)
     if command == "rest" and named:
         awake_until = free_until = 0
-        return show('Rest teesukuntunna. "Manoj" ani piliste vasta')
+        messages.put(("heard", "Meeru: Manoj rest"))
+        return messages.put(("done", 'Rest teesukuntunna. "Manoj" ani piliste vasta'))
     if command:
         sure = result.get("result", [])
         sure = sum(w["conf"] for w in sure) / max(1, len(sure))
         if not named and sure < 0.8:
+            messages.put(("heard", f"Vinnadi: {command}?"))
+            messages.put(("error", "Spashtamga ledu, malli cheppandi"))
             return log(f"heard: {say}   (ignored: not clear)")
         free_until = 0
         log(f"heard: {say}")
+        messages.put(("heard", f"Meeru: {command}"))
+        messages.put(("work", "Chesthunnanu..."))
         return send("task" if named else "more", command)
     if named or now < free_until:    # something not in the list: let Whisper write it out
         free_until = 0
@@ -252,12 +271,13 @@ def heard(audio_bytes, result):
 
 def slow(audio_bytes, kind):
     if whisper is None:
-        return show("Konchem aagandi, inka load avuthundi", "work")
+        return messages.put(("work", "Konchem aagandi, inka load avuthundi"))
     try:
         slow_jobs.put_nowait((audio_bytes, kind))
-        show("Ardham chesukuntunna...", "work")
+        messages.put(("heard", ""))
+        messages.put(("work", "Ardham chesukuntunna..."))
     except queue.Full:
-        show("Mundu pani avaneeyandi", "work")
+        messages.put(("work", "Mundu pani avaneeyandi"))
 
 
 def whisper_worker():
@@ -285,7 +305,7 @@ def whisper_worker():
         if kind == "task":
             text = WAKE_TEXT.sub("", text)
         if text.strip(" .!?"):
-            messages.put(("listen", "Vinnanu: " + text))
+            messages.put(("heard", "Meeru: " + text))
             send("task", text)
         else:
             messages.put(("error", "Vinapadaledu, malli cheppandi"))
