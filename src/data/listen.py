@@ -20,15 +20,30 @@ def log(text):
 
 # Only one Manoj at a time: a new one tells the old one to quit
 PORT = 47533
+
+
+def quit_when_replaced(server):
+    server.accept()
+    os._exit(0)                 # at once, even if this one is still busy loading
+
+
 try:
     socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
     log("Closing the Manoj that was already running...")
-    time.sleep(2)
 except OSError:
     pass
-alone = socket.socket()
-alone.bind(("127.0.0.1", PORT))
+for attempt in range(30):       # the old one may need a few seconds to go
+    alone = socket.socket()
+    try:
+        alone.bind(("127.0.0.1", PORT))
+        break
+    except OSError:
+        alone.close()
+        time.sleep(0.5)
+else:
+    sys.exit("The old Manoj did not close. Restart the laptop once.")
 alone.listen()
+threading.Thread(target=quit_when_replaced, args=(alone,), daemon=True).start()
 
 log("2/3 Loading the voice models...")
 vosk.SetLogLevel(-1)
@@ -273,11 +288,6 @@ def read_voice_js():
     messages.put(("quit", ""))       # voice.js has gone (terminal closed): leave the screen
 
 
-def wait_for_newer():
-    alone.accept()
-    messages.put(("quit", ""))
-
-
 def send(kind, text):
     print(f"{kind}:{text}", flush=True)
 
@@ -339,7 +349,8 @@ def slow(audio_bytes, kind):
 def whisper_worker():
     global whisper
     from faster_whisper import WhisperModel
-    options = dict(device="cpu", compute_type="int8", download_root=r"B:\whisper-models")
+    options = dict(device="cpu", compute_type="int8", cpu_threads=2,  # leave the laptop some room
+                    download_root=r"B:\whisper-models")
     try:
         try:
             whisper = WhisperModel("base.en", local_files_only=True, **options)
@@ -395,7 +406,7 @@ def listen():
 log("3/3 Opening the microphone and icon...")
 with sd.RawInputStream(samplerate=RATE, blocksize=RATE // 10, dtype="int16", channels=1,
                        callback=lambda data, *_: audio.put(bytes(data))):
-    for job in (listen, whisper_worker, read_voice_js, wait_for_newer):
+    for job in (listen, whisper_worker, read_voice_js):
         threading.Thread(target=job, daemon=True).start()
     print("READY", flush=True)
     awake_until = time.time() + AWAKE      # awake as soon as the laptop starts

@@ -405,7 +405,37 @@ const system = {
     "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend',$false,$false)"]],
 };
 
+// Starting PowerShell for every command is slow, so one stays open and runs windows.ps1
+const hostCode = `
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  try {
+    $job = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
+    $named = @{}
+    for ($i = 0; $i -lt $job.args.Count; $i++) {
+      $key = $job.args[$i].Substring(1)
+      if ($key -eq 'Shell') { $named[$key] = $true } else { $i++; $named[$key] = $job.args[$i] }
+    }
+    & $job.file @named | Out-Host
+  } catch { Write-Host "Error: $_" }
+  Write-Host ("   (windows action took {0:n1} s)" -f $clock.Elapsed.TotalSeconds)
+}`;
+let host = null;
+function powershellHost() {
+  if (host && host.exitCode === null) return host;
+  host = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand",
+    Buffer.from(hostCode, "utf16le").toString("base64")], { stdio: ["pipe", "inherit", "inherit"], windowsHide: true });
+  host.on("error", (error) => console.log("Could not run:", error.message));
+  host.stdin.on("error", () => {});
+  return host;
+}
+
 function start(executable, args, options = {}) {
+  const file = args.indexOf("-File");
+  if (executable === "powershell.exe" && file >= 0 && args[file + 1].endsWith("windows.ps1")) {
+    const job = { file: args[file + 1], args: args.slice(file + 2) };
+    return powershellHost().stdin.write(Buffer.from(JSON.stringify(job)).toString("base64") + "\n");
+  }
   const child = spawn(executable, args, { stdio: ["ignore", "inherit", "inherit"], ...options });
   child.on("error", (error) => console.log("Could not run:", error.message));
 }
@@ -988,6 +1018,7 @@ async function heard(sentence, named) {
 
 readline.createInterface({ input: listener.stdout }).on("line", (line) => {
   if (line === "READY") {
+    powershellHost(); // warm it up before the first command
     brain.monitor();
     return console.log('Listening. Say "Manoj".');
   }
@@ -1001,4 +1032,4 @@ readline.createInterface({ input: listener.stdout }).on("line", (line) => {
 });
 
 listener.on("error", (error) => console.log("Could not start the listener:", error.message));
-listener.on("exit", () => { console.log("Stopped listening."); process.exit(0); });
+listener.on("exit", () => { console.log("Stopped listening."); host?.kill(); process.exit(0); });
