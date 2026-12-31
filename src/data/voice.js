@@ -254,6 +254,134 @@ const tools = {
 };
 numbers.forEach((word, i) => { tools[`open ${word}`] = () => openFile(found[i]); });
 
+// ---------- Bluetooth, Wi-Fi, phone, wallpaper, power ----------
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const safely = (job) => () => job().catch((error) => show("Error: " + error.message, "error"));
+
+async function radio(kind, state) {
+  const name = kind === "WiFi" ? "Wi-Fi" : kind;
+  const result = await sh(...script("-Action", "radio", "-Keys", kind, "-Text", state));
+  if (result.out.endsWith("Allowed")) return show(`${name} ${state.toLowerCase()} chesanu`);
+  show(`${name} ${state.toLowerCase()} cheyyalekapoyanu`, "error");
+  console.log(result.out, result.err);
+}
+
+async function connectWifi(wanted = "") {
+  await sh(...script("-Action", "radio", "-Keys", "WiFi", "-Text", "On"));
+  await pause(2000);
+  const saved = (await sh("netsh.exe", ["wlan", "show", "profiles"])).out.split(/\r?\n/)
+    .map((line) => line.match(/Profile\s*:\s*(.+)$/)?.[1].trim()).filter(Boolean);
+  const squash = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const name = wanted ? saved.find((s) => squash(s).includes(squash(wanted))) : saved[0];
+  if (!name) return show(wanted ? `"${wanted}" saved Wi-Fi lo ledu` : "Saved Wi-Fi emi ledu", "error");
+  const result = await sh("netsh.exe", ["wlan", "connect", `name=${name}`]);
+  show(result.ok ? `Wi-Fi connect chesthunnanu: ${name}` : `Wi-Fi connect avvaledu: ${name}`, result.ok ? "done" : "error");
+}
+
+async function disconnectWifi() {
+  const result = await sh("netsh.exe", ["wlan", "disconnect"]);
+  show(result.ok ? "Wi-Fi disconnect chesanu" : "Disconnect avvaledu", result.ok ? "done" : "error");
+}
+
+function connectPhone() {
+  const app = Object.keys(openApp).find((name) => /^open o ?(plus )?connect/.test(name));
+  if (!app) return show("O+ Connect app dorakaledu", "error");
+  start("explorer.exe", [`shell:AppsFolder\\${openApp[app]}`]);
+  show("O+ Connect open chesanu. Phone lo kuda open cheyyandi");
+}
+
+let wallpaperAt = -1;
+async function changeWallpaper() {
+  const images = (dir, depth = 0) => {
+    try {
+      return fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) return depth < 2 && !/screenshot/i.test(entry.name) ? images(full, depth + 1) : [];
+        return /\.(jpe?g|png|bmp)$/i.test(entry.name) ? [full] : [];
+      });
+    } catch {
+      return [];
+    }
+  };
+  let list = images(path.join(home, "Pictures"));
+  if (list.length < 2) list = list.concat(images(path.join(process.env.WINDIR ?? "C:\\Windows", "Web", "Wallpaper")));
+  if (!list.length) return show("Pictures folder lo photos levu", "error");
+  wallpaperAt = (wallpaperAt + 1) % list.length;
+  const result = await sh(...script("-Action", "wallpaper", "-Text", list[wallpaperAt]));
+  show(result.out === "OK" ? `Wallpaper marchanu: ${path.basename(list[wallpaperAt])}` : "Wallpaper maraledu",
+    result.out === "OK" ? "done" : "error");
+}
+
+// Close the windows first so apps can ask to save, then shut down
+async function shutDown() {
+  show("Anni close chesi shutdown chesthunnanu", "work");
+  await sh(...script("-Action", "closeall"));
+  await pause(5000);
+  const action = system["shutdown"];
+  if (typeof action === "function") return action();
+  if (action) return start(...action);
+  start("shutdown.exe", ["/s", "/t", "10"]);
+}
+
+function startDay() {
+  run("open brave");
+  run("open vscode");
+}
+
+function showCommands() {
+  showText([
+    "MANOJ COMMANDS",
+    "",
+    "Apps:      start | open <app> | close <app> | switch to <app> | close all",
+    "Window:    maximize | minimize | close this | refresh | scroll up/down",
+    "Tabs:      new tab | next tab | close tab | switch to <name> tab",
+    "Typing:    type this | send it | copy | paste | select all",
+    "Files:     open b drive | find <name> | open it in vs code | open this folder in git bash",
+    "Git:       git status | git add | git commit | git push",
+    "Network:   turn on/off bluetooth | turn on/off wifi | connect wifi | disconnect wifi",
+    "Phone:     connect my phone",
+    "Desktop:   change wallpaper",
+    "Timer:     set timer for five minutes | stop timer",
+    "Tasks:     add task | show tasks | due tasks | take note | show notes",
+    "Laptop:    battery | drive space | lock | sleep | restart | shutdown",
+    "Manoj:     Manoj | rest | confirm | cancel | stop listening",
+  ]);
+}
+
+Object.assign(tools, {
+  "start": startDay,
+  "show commands": showCommands,
+  "shutdown": safely(shutDown),
+  "change wallpaper": safely(changeWallpaper),
+  "connect my phone": connectPhone,
+  "connect phone": connectPhone,
+  "connect my mobile": connectPhone,
+  "connect wifi": safely(() => connectWifi()),
+  "connect to wifi": safely(() => connectWifi()),
+  "disconnect": safely(disconnectWifi),
+  "disconnect wifi": safely(disconnectWifi),
+});
+for (const [word, kind] of [["bluetooth", "Bluetooth"], ["wifi", "WiFi"]]) {
+  for (const state of ["on", "off"]) {
+    const job = safely(() => radio(kind, state === "on" ? "On" : "Off"));
+    for (const say of [`turn ${state} ${word}`, `turn ${state} the ${word}`, `${word} ${state}`, `turn ${word} ${state}`]) tools[say] = job;
+  }
+}
+
+// Timers count down on the panel under the icon
+const timeWords = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+  ten: 10, fifteen: 15, twenty: 20, thirty: 30, "forty five": 45, sixty: 60 };
+const timerPhrases = ["stop timer", ...Object.keys(timeWords).flatMap((word) => [
+  `set timer for ${word} ${word === "one" ? "minute" : "minutes"}`,
+  `set a timer for ${word} ${word === "one" ? "minute" : "minutes"}`]), "set timer for one hour"];
+
+function setTimer(amount, unit) {
+  const count = timeWords[amount] ?? Number(amount);
+  if (!count) return show("Entha time? \"set timer for five minutes\" ani cheppandi", "error");
+  show(String(count * { second: 1, minute: 60, hour: 3600 }[unit]), "timer");
+  show(`Timer start: ${count} ${unit}${count > 1 ? "s" : ""}`);
+}
+
 // Commands that take the next sentence you say
 const dictation = { "find file": findFile, "take note": takeNote, "add task": addTask };
 for (const say of ["type", "type this", "type this one", "type it", "type that"]) dictation[say] = typeText;
@@ -680,6 +808,10 @@ function createBrain(io) {
   ];
 
   const rules = [
+    [/^(?:set|start|put) (?:a |the )?timer (?:for )?(forty five|\S+) (second|minute|hour)s?$/, (m) => io.timer(m[1], m[2])],
+    [/^(?:set|start|put) (?:a )?(forty five|\S+) (second|minute|hour)s? timer$/, (m) => io.timer(m[1], m[2])],
+    [/^(?:stop|cancel) (?:the )?timer$/, () => io.stopTimer()],
+    [/^connect (?:to )?(?:the )?(?:wi-?fi )(.+)$/, (m) => io.wifi(m[1])],
     [/^(?:go|switch|move) to (?:the )?tab (?:number )?(\w+)$|^(?:open )?tab (?:number )?(\w+)$/, (m) => {
       const n = toNumber(m[1] || m[2]);
       return n ? io.keys(`ctrl+${n}`) : "skip";
@@ -723,7 +855,7 @@ function createBrain(io) {
     const text = clean(sentence);
     if (!text) return;
     // these change things, and videos say them too: they need "Manoj"
-    if (!named && /^(open|close|type|send|submit|search|google|youtube)\b/.test(text)) {
+    if (!named && /^close\b/.test(text)) {
       return io.show(`"Manoj ${text}" ani cheppandi`, "ask");
     }
     const key = keyRules.find(([pattern]) => pattern.test(text));
@@ -774,6 +906,9 @@ const brain = createBrain({
     .filter((name) => !needsName.includes(name)),
   found: (list) => { found = list; },
   type: typeText,
+  timer: setTimer,
+  stopTimer: () => { show("0", "timer"); show("Timer aapesanu"); },
+  wifi: (name) => safely(() => connectWifi(name))(),
   frontTitle: async () => (await sh(...script("-Action", "title"))).out,
   appData: () => process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming"),
   awake: () => show("", "awake"),
@@ -795,6 +930,7 @@ const phrases = [
   "maximize", "next tab", "previous tab", "new tab", "close tab", "copy", "paste", "select all",
   "send it", "close this", "close it", "scroll down", "scroll up", "battery health", "drive space",
   "open it in vs code", "open this folder in git bash", "open it in git bash", "open this folder in vs code",
+  ...timerPhrases,
   ..."abcdefghijklmnopqrstuvwxyz".split("").filter((l) => fs.existsSync(`${l.toUpperCase()}:\\`)).map((l) => `open ${l} drive`),
 ];
 const phraseFile = path.join(os.tmpdir(), "manoj-phrases.json");
@@ -832,7 +968,7 @@ async function heard(sentence, named) {
     show("", "awake");
     return search(command, sentence.replace(/[.!?]+$/, ""));
   }
-  if (named && (searches[text] || dictation[text])) {
+  if (searches[text] || dictation[text]) {
     waitingFor = text;
     waitingUntil = Date.now() + 15000;
     return show("Cheppandi...", "dictate");

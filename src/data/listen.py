@@ -43,6 +43,7 @@ SAY_AS = {
     "linkedin": "linked in", "stackoverflow": "stack overflow", "localhost": "local host",
     "powershell": "power shell", "gitignore": "git ignore", "json": "jason", "js": "j s",
     "npm": "n p m", "dns": "d n s", "ip": "i p", "git": "get", "downloads": "down loads", "todo": "to do", "netstat": "net stat",
+    "bluetooth": "blue tooth", "wifi": "wi fi", "wallpaper": "wall paper",
     "3000": "three thousand", "5000": "five thousand", "5173": "five one seven three",
 }
 
@@ -73,7 +74,7 @@ with open(os.environ["VOICE_PHRASE_FILE"], encoding="utf-8") as f:
             table.setdefault(phrase, command)
 grammar = NAMES + list(table) + [f"{WAKE} {say}" for say in table] + ["[unk]"]
 
-AWAKE = 120          # seconds after the last command that "Manoj" is not needed
+AWAKE = 60           # seconds after the last command that "Manoj" is not needed
 awake_until = 0
 free_until = 0       # after a bare "Manoj": the next unknown sentence goes to Whisper
 dictate_until = 0    # waiting for the words to type / search
@@ -91,7 +92,7 @@ root.overrideredirect(True)  # no title bar or border
 root.attributes("-topmost", True)
 if sys.platform == "win32":
     root.attributes("-transparentcolor", CLEAR)
-root.geometry(f"360x230+{root.winfo_screenwidth() - 370}+{root.winfo_screenheight() - 290}")
+root.geometry(f"360x300+{root.winfo_screenwidth() - 370}+{root.winfo_screenheight() - 360}")
 picture = tk.Label(root, bg=CLEAR, bd=0, cursor="hand2")
 picture.pack(anchor="e", padx=8)
 card = tk.Frame(root, bg="#111827")           # message card under the icon
@@ -166,6 +167,59 @@ def show(message, state="done"):
     hide_at = time.time() + (3 if battery else 30 if state == "ask" else 9)
 
 
+# ---------- Live panel under the icon: time, battery, awake/sleep, timer ----------
+panel = tk.Label(root, bg="#334155", fg="#ffffff", font=("Segoe UI Semibold", 9), padx=10, pady=3, justify="center")
+panel.pack(anchor="e", padx=8)
+timer_end = 0
+
+
+def battery_level():
+    try:
+        import ctypes
+
+        class Power(ctypes.Structure):
+            _fields_ = [("ac", ctypes.c_byte), ("flag", ctypes.c_byte), ("percent", ctypes.c_ubyte),
+                        ("saver", ctypes.c_byte), ("left", ctypes.c_ulong), ("full", ctypes.c_ulong)]
+
+        power = Power()
+        ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(power))
+        return (power.percent, power.ac == 1) if power.percent <= 100 else None
+    except Exception:
+        return None
+
+
+def tick():
+    global timer_end, awake_until
+    now = time.time()
+    line = time.strftime("%I:%M %p").lstrip("0")
+    colour = "#334155"                      # sleeping
+    battery = battery_level()
+    if battery:
+        line += f"   {battery[0]}%{' +' if battery[1] else ''}"
+    state = "SLEEP"
+    if now < awake_until:
+        state = "AWAKE" if awake_until == float("inf") else f"AWAKE {int(awake_until - now)}s"
+        colour = "#15803d"
+    if battery and battery[0] <= 20 and not battery[1]:
+        colour = "#b91c1c"
+    line += "\n" + state
+    if timer_end:
+        left = int(timer_end - now + 0.999)
+        if left > 0:
+            line += f"   TIMER {left // 60:02d}:{left % 60:02d}"
+            colour = "#c2410c"
+        else:
+            timer_end = 0
+            show("Timer ayyipoyindi!", "ask")
+            try:
+                import winsound
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            except Exception:
+                pass
+    panel.config(text=line, bg=colour)
+    root.after(500, tick)
+
+
 def animate():
     global photo, hide_at
     now = time.time()
@@ -192,12 +246,14 @@ def show_heard(text):
 
 
 def poll():
-    global awake_until, dictate_until
+    global awake_until, dictate_until, timer_end
     while not messages.empty():
         state, text = messages.get()
         if state == "awake":          # a command ran: count the 2 minutes again
             if time.time() < awake_until:
                 awake_until = time.time() + AWAKE
+        elif state == "timer":
+            timer_end = time.time() + int(text) if int(text) else 0
         elif state == "heard":
             show_heard(text)
         elif state == "quit":
@@ -342,7 +398,9 @@ with sd.RawInputStream(samplerate=RATE, blocksize=RATE // 10, dtype="int16", cha
     for job in (listen, whisper_worker, read_voice_js, wait_for_newer):
         threading.Thread(target=job, daemon=True).start()
     print("READY", flush=True)
+    awake_until = time.time() + AWAKE      # awake as soon as the laptop starts
     animate()
+    tick()
     poll()
-    show('"Manoj" ani piliste vintanu', "listen")
+    show("Ready. Cheppandi Raju", "listen")
     root.mainloop()

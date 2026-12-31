@@ -10,6 +10,7 @@ public static class Win {
   delegate bool Proc(IntPtr h, IntPtr l);
   [DllImport("user32.dll")] static extern bool EnumWindows(Proc p, IntPtr l);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SystemParametersInfo(uint action, uint p, string value, uint flags);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint id);
@@ -40,6 +41,29 @@ if (-not (Test-Path $dll)) { try { Add-Type -TypeDefinition $source -OutputAssem
 if (Test-Path $dll) { Add-Type -Path $dll } else { Add-Type -TypeDefinition $source }
 
 $terminals = 'WindowsTerminal', 'conhost', 'powershell', 'pwsh', 'cmd'
+
+if ($Action -eq 'wallpaper') {
+  if ([Win]::SystemParametersInfo(20, 0, $Text, 3)) { 'OK' }
+  return
+}
+
+if ($Action -eq 'radio') {   # Bluetooth or Wi-Fi on/off, like the switches in Settings
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+  function Await($operation, $type) {
+    $task = $asTask.MakeGenericMethod($type).Invoke($null, @($operation))
+    [void]$task.Wait(10000)
+    $task.Result
+  }
+  [void][Windows.Devices.Radios.Radio, Windows.System.Devices, ContentType = WindowsRuntime]
+  [void](Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]))
+  $radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+  $radio = $radios | Where-Object { "$($_.Kind)" -eq $Keys } | Select-Object -First 1
+  if (-not $radio) { 'NONE'; return }
+  "$(Await ($radio.SetStateAsync($Text)) ([Windows.Devices.Radios.RadioAccessStatus]))"
+  return
+}
 
 if ($Action -eq 'title') {   # which window is in front
   [Console]::OutputEncoding = [Text.Encoding]::UTF8
