@@ -93,17 +93,26 @@ for phrase in ("what is my city", "what is my name", "recall my city", "recall m
                "display my tasks", "show my task", "switch back to it"):
     if all(map(known, phrase.split())):
         table.setdefault(phrase, phrase)
+# Map complete time questions directly. Never guess from "ten" or partial speech.
+for phrase in ("what is time", "what is the time", "what time is it", "tell me the time",
+               "current time", "what is the current time", "tell me time", "time please"):
+    if all(map(known, phrase.split())):
+        table.setdefault(phrase, "what time")
+for phrase in ("what is my full name", "recall my full name", "display my tasks", "show me my tasks"):
+    if all(map(known, phrase.split())):
+        table.setdefault(phrase, phrase)
 grammar = NAMES + list(table) + [f"{WAKE} {say}" for say in table] + ["[unk]"]
 
 AWAKE = 30  # idle timeout after each recognized command
 awake_until = dictate_until = 0
+query_tag = None
 whisper = None
 slow_jobs = queue.Queue(maxsize=1)
 WAKE_TEXT = re.compile(r"^\W*(?:(?:hey|hi|ok|okay)\W+)?(?:manoj|manoje|manooj|mano j|man oj|manoch|manuj)\b\W*", re.I)
 # Only forward supported command families. Do not log private background text.
 INTENT = re.compile(
     r"^(?:(?:please|can you|could you|okay|now)\W+)*(?:remember|recall|forget|learn|save|run|"
-    r"show|display|list|read|check|tell|what|who|when|where|how|why|open|start|launch|"
+    r"time|current|show|display|list|read|check|tell|what|who|when|where|how|why|open|start|launch|"
     r"switch|change|go|move|copy|paste|cut|select|close|scroll|set|put|stop|cancel|"
     r"connect|find|search|locate|look|git|push|google|youtube|take|write|add|type|"
     r"maximize|minimize|send|submit|battery|drive|storage|disk|timer|number|tab|"
@@ -274,7 +283,7 @@ def show_heard(text):
 
 
 def poll():
-    global awake_until, dictate_until, timer_end
+    global awake_until, dictate_until, timer_end, query_tag
     while not messages.empty():
         state, text = messages.get()
         if state == "awake":
@@ -291,7 +300,8 @@ def poll():
             root.destroy()
             return
         else:
-            if state == "dictate":
+            if state == "dictate" or re.fullmatch(r"query[0-9]+", state):
+                query_tag = state if state.startswith("query") else None
                 dictate_until = time.time() + 15
                 state = "listen"
             show(text, state)
@@ -319,7 +329,7 @@ def heard(audio_bytes, result):
     now = time.time()
     if now < dictate_until:
         dictate_until = 0
-        return slow(audio_bytes, "words")
+        return slow(audio_bytes, query_tag or "words")
     tokens = result.get("text", "").split()
     words = result.get("result", [])
     n = len(WAKE.split())
@@ -352,6 +362,9 @@ def heard(audio_bytes, result):
             awake_until = now + AWAKE
             messages.put(("work", "Chesthunnanu..."))
             return send("task" if named else "more", command)
+        # A second pass is safe for these read-only commands.
+        if not named and command in ("what time", "battery health", "show tasks", "show task", "show memory"):
+            return slow(audio_bytes, "verify:" + command)
         if not named or command in ("confirm", "cancel", "stop listening"):
             return messages.put(("ask", "Not clear. Repeat Manoj " + command))
     elif not named and not INTENT.match(say):
@@ -393,11 +406,23 @@ def whisper_worker():
             parts, _ = whisper.transcribe(
                 sound, language="en", beam_size=1, temperature=0.0,
                 vad_filter=True, vad_parameters=dict(min_silence_duration_ms=550, speech_pad_ms=250),
-                hotwords=None if kind == "words" else "Manoj, Bengaluru, Bangalore, Raju, Brave, VS Code",
+                hotwords=None if kind == "words" or kind.startswith("query") else "Manoj, Bengaluru, Bangalore, Raju, Brave, VS Code",
                 condition_on_previous_text=False)
             text = " ".join(p.text.strip() for p in parts
                             if p.no_speech_prob < 0.55 and p.compression_ratio < 2.0
                             and p.avg_logprob > -0.95).strip()
+            if kind.startswith("query"):
+                if text:
+                    display_command(text)
+                send(kind, text)
+                continue
+            if kind.startswith("verify:"):
+                expected = kind.split(":", 1)[1]
+                normalized = re.sub(r"[^a-z ]", "", text.lower()).strip()
+                if time.time() >= awake_until or table.get(normalized) != expected:
+                    messages.put(("ask", "Not clear. Repeat Manoj " + expected))
+                    continue
+                text, kind = expected, "reply"
             if kind == "reply" and time.time() >= awake_until:
                 messages.put(("done", "Session ended"))
                 continue

@@ -141,6 +141,33 @@ const answers = {
 };
 
 // ---------- Voice search: the next sentence you say is the search text ----------
+const voiceSearch = new Map([
+  ["search this", "YouTube"], ["search this on youtube", "YouTube"],
+  ["google it", "Google"], ["google this", "Google"],
+  ["search google", "Google"], ["search youtube", "YouTube"], ["youtube search", "YouTube"]
+]);
+let queryId = 0, query = null;
+function beginQuery(site) {
+  const id = ++queryId;
+  query = { id, site, deadline: Date.now() + 20000 };
+  show("", "awake");
+  show(site + ": say your search or cancel", "query" + id);
+}
+function finishQuery(id, words) {
+  if (!query || query.id !== id) return;
+  const { site, deadline } = query;
+  query = null;
+  const text = words.replace(/[\r\n]+/g, " ").trim().replace(/[.?!]+$/, "").trim();
+  if (!text || Date.now() > deadline || /^(?:manoj[, ]+)?(?:cancel|stop|never mind|stop listening|rest)$/i.test(text))
+    return show("Search cancelled");
+  const url = new URL(site === "YouTube" ? "https://www.youtube.com/results" : "https://www.google.com/search");
+  url.searchParams.set(site === "YouTube" ? "search_query" : "q", text);
+  show("", "awake");
+  show(site + ": " + text, "work");
+  const child = start("rundll32.exe", ["url.dll,FileProtocolHandler", url.href]);
+  child.once("exit", code => show(code === 0 ? site + " search requested: " + text : "Browser launch failed", code === 0 ? "done" : "error"));
+}
+
 const searches = {
   "search youtube": "https://www.youtube.com/results?search_query=",
   "youtube search": "https://www.youtube.com/results?search_query=",
@@ -149,7 +176,7 @@ const searches = {
 
 function search(name, words) {
   console.log(`\n> ${name}: ${words}`);
-  show(words);
+  show(words, "work");
   if (dictation[name]) return dictation[name](words);
   if (name !== "search google") { // type it into the YouTube app that is already open
     return start(...script("-Action", "keys", "-Keys", "search", "-Title", "(^| - )YouTube($| - )", "-Text", words));
@@ -389,8 +416,7 @@ for (const say of ["type", "type this", "type this one", "type it", "type that"]
 
 // Pastes into whatever input box has the cursor
 function typeText(words) {
-  start(...script("-Action", "keys", "-Keys", "type", "-Text", words));
-  show(`Type chesanu: ${words} ("send it" ante pampistanu)`);
+  return start(...script("-Action", "keys", "-Keys", "type", "-Text", words));
 }
 
 // ---------- Running things ----------
@@ -408,6 +434,8 @@ const system = {
 
 // Starting PowerShell for every command is slow, so one stays open and runs windows.ps1
 const hostCode = `
+$ProgressPreference = "SilentlyContinue"
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 while ($null -ne ($line = [Console]::In.ReadLine())) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   try {
@@ -417,28 +445,70 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       $key = $job.args[$i].Substring(1)
       if ($key -eq 'Shell') { $named[$key] = $true } else { $i++; $named[$key] = $job.args[$i] }
     }
-    & $job.file @named | Out-Host
-  } catch { Write-Host "Error: $_" }
-  Write-Host ("   (windows action took {0:n1} s)" -f $clock.Elapsed.TotalSeconds)
+    $ErrorActionPreference = "Stop"
+    $result = & $job.file @named
+    $answer = @{ id=$job.id; ok=$true; note=($result -join " ") }
+  } catch { $answer = @{ id=$job.id; ok=$false; note=$_.Exception.Message } }
+  $answer.ms = $clock.ElapsedMilliseconds
+  [Console]::Out.WriteLine(($answer | ConvertTo-Json -Compress))
 }`;
-let host = null;
+let host = null, nextJob = 0;
+const jobs = new Map();
+function finish(id, ok, note, ms) {
+  const job = jobs.get(id);
+  if (!job) return;
+  jobs.delete(id);
+  clearTimeout(job.timer);
+  if (job.label !== "warm") {
+    if (ms != null) console.log("   Windows: " + ms + " ms");
+    show(ok ? (note || job.label) : (note || "Windows action failed"), ok ? "done" : "error");
+  } else if (!ok) console.warn("Window warm-up:", note);
+  job.resolve(ok);
+}
 function powershellHost() {
-  if (host && host.exitCode === null) return host;
-  host = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand",
-    Buffer.from(hostCode, "utf16le").toString("base64")], { stdio: ["pipe", "inherit", "inherit"], windowsHide: true });
-  host.on("error", (error) => console.log("Could not run:", error.message));
-  host.stdin.on("error", () => {});
-  return host;
+  if (host && host.exitCode === null && !host.killed) return host;
+  const proc = host = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-EncodedCommand",
+    Buffer.from(hostCode, "utf16le").toString("base64")], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
+  const fail = error => {
+    if (host === proc) host = null;
+    for (const [id, job] of jobs) if (job.proc === proc) finish(id, false, error?.message || "Window helper stopped");
+  };
+  proc.on("error", fail);
+  proc.on("close", () => fail());
+  proc.stdin.on("error", fail);
+  readline.createInterface({ input: proc.stdout }).on("line", line => {
+    try {
+      const r = JSON.parse(line);
+      if (jobs.get(r.id)?.proc === proc) finish(r.id, r.ok, r.note, r.ms);
+    } catch { console.warn("Window helper:", line); }
+  });
+  return proc;
+}
+
+function windowJob(file, args) {
+  const proc = powershellHost(), id = ++nextJob;
+  const action = args[1], key = args[args.indexOf("-Keys")+1];
+  const label = action === "keys" ? "Keys sent: " + key :
+    action === "switch" ? "Window switched" : action === "warm" ? "warm" : "Request sent: " + action;
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      finish(id, false, "No response from Windows. Check the target window.");
+      proc.kill();
+    }, 20000);
+    jobs.set(id, { proc, label, resolve, timer });
+    proc.stdin.write(Buffer.from(JSON.stringify({ id, file, args })).toString("base64") + "\n",
+      err => { if (err) finish(id, false, err.message); });
+  });
 }
 
 function start(executable, args, options = {}) {
   const file = args.indexOf("-File");
   if (executable === "powershell.exe" && file >= 0 && args[file + 1].endsWith("windows.ps1")) {
-    const job = { file: args[file + 1], args: args.slice(file + 2) };
-    return powershellHost().stdin.write(Buffer.from(JSON.stringify(job)).toString("base64") + "\n");
+    return windowJob(args[file + 1], args.slice(file + 2));
   }
   const child = spawn(executable, args, { stdio: ["ignore", "inherit", "inherit"], ...options });
-  child.on("error", (error) => console.log("Could not run:", error.message));
+  child.on("error", error => show("Could not run: " + error.message, "error"));
+  return child;
 }
 
 // Manoj's own terminal is hidden, so results need a window of their own
@@ -493,7 +563,7 @@ async function runRuth(name) {
     }
   } catch (error) {
     console.log("Ruth error:", error.message);
-    show("Ruth error");
+    show("Ruth error: " + error.message, "error");
   } finally {
     ruthBusy = false;
   }
@@ -517,9 +587,12 @@ function run(name) {
   if (showsResult(command) && !noOutput.includes(name)) return openWindow(command.args.at(-1));
   // "cursor" is a .cmd file on Windows, so it has to go through cmd.exe
   // VS Code prints its own logs; keep them out of this window
+  if (/Code[.]exe$/i.test(command.executable)) {
+    return start(command.executable, command.args, { stdio: "ignore" });
+  }
   if (command.executable === "code") return start("cmd.exe", ["/c", "code", ...command.args], { stdio: "ignore" });
   if (command.executable === "cursor") return start("cmd.exe", ["/c", "cursor", ...command.args]);
-  start(command.executable, command.args);
+  return start(command.executable, command.args);
 }
 
 // ---------- Understanding sentences, laptop reports ----------
@@ -864,11 +937,10 @@ function createBrain(io) {
     }],
     [/^open (?:it|this|that|(?:this|that|the) (?:folder|file|project))?(?: ?(?:in|with) )?(vs code|git bash)?$/, (m) => open(current, m[1])],
     [/^open (?:the )?(.+?) (?:in|with) (vs code|git bash)$/, async (m) => { await find(m[1].replace(/ (folder|project)$/, ""), null, "folder"); if (results.length) open(current, m[2]); }],
-    [/^close (?:it|this|that|(?:this|that|the) (?:folder|file|project|window))$/, () => {
+    [/^close (?:it|this|that|(?:this|that|the) (?:folder|file|project|window))$/, async () => {
       if (!opened) return io.keys("ctrl+w");
-      io.windows("-Action", "close", "-Title", opened);
-      opened = null;
-      io.show("Close chesanu", "done");
+      const sent = await io.windows("-Action", "close", "-Title", opened);
+      if (sent) opened = null;
     }],
     [/^git add(?: (?:dot|\.|all))?(?: and)? (?:git )?commit(?: and)? (?:git )?push.*$|^(?:save|push) (?:everything )?to git$/, async () => (await git("add")) && (await git("commit")) && git("push")],
     [/^git commit(?: (?:-m|with message|message|as) (.+))?$/, (m) => git("commit", m[1])],
@@ -889,8 +961,12 @@ function createBrain(io) {
     if (!named && /^close\b/.test(text)) {
       return io.show(`"Manoj ${text}" ani cheppandi`, "ask");
     }
+    if (/^(?:what is (?:the )?(?:current )?time|what time is it|tell me (?:the )?time|current time|time|time please|what's the time)$/.test(text)) {
+      io.awake();
+      return io.run("what time");
+    }
     const key = keyRules.find(([pattern]) => pattern.test(text));
-    if (key) { io.awake(); io.show(text, "done"); return io.keys(key[1]); }
+    if (key) { io.awake(); io.show(text, "work"); return io.keys(key[1]); }
     // Whisper spells freely ("chat GPT", "5 minutes"), so compare without spaces and with number words
     const spelled = (t) => t.replace(/\b(1|2|3|4|5|6|7|8|9|10|15|30)\b(?= minutes| hour|$)/g,
       (n) => ({ 10: "ten", 15: "fifteen", 30: "thirty" })[n] ?? numberWords[n - 1]);
@@ -960,7 +1036,7 @@ const memory = createMemory({
 const phrases = [
   ...Object.keys(commands).filter((n) => !needsName.includes(n) && !unspoken.includes(n)),
   ...Object.keys(aliases), ...Object.keys(windowCommands), ...Object.keys(answers), ...Object.keys(openApp),
-  ...ruthCommands, ...Object.keys(tools), ...Object.keys(searches), ...Object.keys(dictation),
+  ...ruthCommands, ...Object.keys(tools), ...voiceSearch.keys(), ...Object.keys(dictation),
   "confirm", "cancel", "stop listening", "rest",
   "git status", "git add", "git commit", "git push", "git pull", "git log", "git diff",
   "maximize", "next tab", "previous tab", "new tab", "close tab", "copy", "paste", "select all",
@@ -984,8 +1060,10 @@ let pendingAt = 0;
 function perform(name) {
   if (!risky.includes(name)) {
     pending = null;
-    show(name);
-    return run(name);
+    show(name, "work");
+    const outcome = run(name);
+    if (outcome?.once) outcome.once("spawn", () => show("Launch requested: " + name));
+    return outcome;
   }
   pending = name;
   pendingAt = Date.now();
@@ -1005,7 +1083,12 @@ async function heard(sentence, named) {
     show("", "awake");
     return search(command, sentence.replace(/[.!?]+$/, ""));
   }
-  if (searches[text] || dictation[text]) {
+  query = null;
+  if (voiceSearch.has(text)) {
+    memory.cancel();
+    return beginQuery(voiceSearch.get(text));
+  }
+  if (dictation[text]) {
     memory.cancel();
     waitingFor = text;
     waitingUntil = Date.now() + 15000;
@@ -1032,10 +1115,12 @@ async function heard(sentence, named) {
 
 readline.createInterface({ input: listener.stdout }).on("line", (line) => {
   if (line === "READY") {
-    powershellHost(); // warm it up before the first command
+    void start(...script("-Action", "warm"));
     brain.monitor();
     return console.log('Listening. Say "Manoj".');
   }
+  const result = line.match(/^query(\d+):(.*)$/);
+  if (result) return finishQuery(Number(result[1]), result[2]);
   const said = line.match(/^(task|more):(.*)$/); // "more": said without "Manoj", soon after a command
   if (said) {
     heard(said[2], said[1] === "task").catch((error) => {

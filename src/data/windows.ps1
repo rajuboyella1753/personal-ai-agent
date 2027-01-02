@@ -35,10 +35,9 @@ public static class Win {
   public static string Kind(IntPtr h) { var s = new StringBuilder(256); GetClassName(h, s, 256); return s.ToString(); }
 }
 '@
-# Compiling takes a second or two, so do it once and reuse the result
-$dll = Join-Path $env:TEMP "manoj-win-$($source.Length).dll"
-if (-not (Test-Path $dll)) { try { Add-Type -TypeDefinition $source -OutputAssembly $dll } catch {} }
-if (Test-Path $dll) { Add-Type -Path $dll } else { Add-Type -TypeDefinition $source }
+# The resident process compiles once before the first command.
+if (-not ('Win' -as [type])) { Add-Type -TypeDefinition $source -ErrorAction Stop }
+if ($Action -eq 'warm') { return }
 
 $terminals = 'WindowsTerminal', 'conhost', 'powershell', 'pwsh', 'cmd'
 
@@ -95,15 +94,15 @@ if ($Action -in 'keys', 'min', 'max', 'restore') {
       [void][Win]::GetWindowThreadProcessId($_, [ref]$id)
       [Win]::Text($_) -match $Title -and $terminals -notcontains (Get-Process -Id $id).ProcessName
     } | Select-Object -First 1
-    if (-not $target) { Write-Host 'YouTube window not found.'; return }
+    if (-not $target) { throw 'YouTube window not found.'; return }
     if ([Win]::IsIconic($target)) { [void][Win]::ShowWindow($target, 9) }
     [Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)   # Alt lets Windows change focus
     [void][Win]::SetForegroundWindow($target)
     [Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
     Start-Sleep -Milliseconds 300
     $front = [Win]::GetForegroundWindow()
-    if ($front -ne $target) { Write-Host 'Windows did not allow switching.'; return }
-    Write-Host "Sending keys to: $([Win]::Text($front))"
+    if ($front -ne $target) { throw 'Windows did not allow switching.'; return }
+
   }
 
   if ($Keys -eq 'search') {
@@ -134,7 +133,21 @@ if ($Action -in 'keys', 'min', 'max', 'restore') {
   [void][Win]::GetWindowThreadProcessId($front, [ref]$owner)
   $inTerminal = $terminals -contains (Get-Process -Id $owner).ProcessName
   if (($inTerminal -or [Win]::Text($front) -eq 'Manoj') -and $Keys -match 'ctrl|enter') {
-    Write-Host 'First switch to another window.'
+    if ($inTerminal -and $Keys -eq 'ctrl+c') {
+      # Read only the current selection. Never send Ctrl+C to a terminal.
+      try {
+        Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes -ErrorAction Stop
+        $el = [Windows.Automation.AutomationElement]::FocusedElement
+        if (-not $el -or $el.Current.ProcessId -ne $owner) { throw 'Selection is not in the terminal' }
+        $pattern = $el.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+        $selected = ($pattern.GetSelection() | ForEach-Object { $_.GetText(-1) }) -join ""
+        if (-not $selected -or [Win]::GetForegroundWindow() -ne $front) { throw 'No selection' }
+        Set-Clipboard -Value $selected -ErrorAction Stop
+        'Terminal selection copied'
+        return
+      } catch { throw 'Select text in the terminal first. If voice copy is unavailable, use the terminal Copy menu.' }
+    }
+    throw 'Switch to the target app first. Terminal shortcuts are protected.' 
     return
   }
 
@@ -163,7 +176,7 @@ if ($Action -in 'keys', 'min', 'max', 'restore') {
 # Never touch the windows that are running Manoj
 $mine = @()
 $id = $PID
-while ($id -and $mine -notcontains $id) {
+while ($Action -ne 'switch' -and $id -and $mine -notcontains $id) {
   $mine += $id
   $id = (Get-CimInstance Win32_Process -Filter "ProcessId=$id").ParentProcessId
 }
@@ -174,14 +187,23 @@ $windows = foreach ($h in [Win]::All()) {
   [void][Win]::GetWindowThreadProcessId($h, [ref]$owner)
   $caption = [Win]::Text($h)
   $kind = [Win]::Kind($h)
-  $name = (Get-Process -Id $owner).ProcessName
+  $name = ''
+  if ($Action -ne 'switch' -or $Shell) {
+    try { $name = [Diagnostics.Process]::GetProcessById([int]$owner).ProcessName } catch { continue }
+  }
   if (-not $caption -or $caption -eq 'Manoj' -or $kind -in 'Progman', 'WorkerW', 'Shell_TrayWnd') { continue }
   # Switching is harmless, so only closing skips the terminal windows
   if ($Action -ne 'switch') {
     if ($mine -contains [int]$owner -and $name -ne 'explorer') { continue }
     if ($keep -contains $name) { continue }
   }
+  if ($Action -eq 'switch') {
+    if ($Shell) { if ($name -notin 'WindowsTerminal','powershell','pwsh') { continue } }
+    elseif ($Class) { if ($kind -ne $Class) { continue } }
+    elseif ($caption -notmatch $Title) { continue }
+  }
   [pscustomobject]@{ Handle = $h; Title = $caption; Kind = $kind; Name = $name }
+  if ($Action -eq 'switch') { break }
 }
 
 function Focus($h) {
@@ -189,12 +211,15 @@ function Focus($h) {
   [Win]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)   # Alt lets Windows change focus
   [void][Win]::SetForegroundWindow($h)
   [Win]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 300
+  for ($i=0; $i -lt 15; $i++) {
+    if ([Win]::GetForegroundWindow() -eq $h) { return $true }
+    Start-Sleep -Milliseconds 20
+  }
   return [Win]::GetForegroundWindow() -eq $h
 }
 
 # WM_CLOSE is like clicking X, so apps can still ask to save
-function Close-It($h) { [void][Win]::PostMessage($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+function Close-It($h) { if (-not [Win]::PostMessage($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) { throw 'Close request failed.' } }
 
 if ($Action -eq 'closeall') {
   $windows | ForEach-Object { Close-It $_.Handle }
@@ -206,17 +231,17 @@ $found = $windows | Where-Object {
   elseif ($Class) { $_.Kind -eq $Class } else { $_.Title -match $Title }
 } | Select-Object -First 1
 
-if (-not $found) { Write-Host "Window not found."; return }
+if (-not $found) { throw "Window not found."; return }
 
 if ($Action -eq 'switch') {
-  if (-not (Focus $found.Handle)) { Write-Host "Windows did not allow switching." }
+  if (-not (Focus $found.Handle)) { throw "Windows did not allow switching." }
   return
 }
 
 # A website in a normal browser window: close only that tab
 $browserTab = $found.Title -match ' - (Google Chrome|Brave|.*Edge)$' -and $Title -notmatch 'Chrome|Brave|Edge'
 if ($browserTab) {
-  if (Focus $found.Handle) { (New-Object -ComObject WScript.Shell).SendKeys('^w') }
+  if (Focus $found.Handle) { (New-Object -ComObject WScript.Shell).SendKeys('^w') } else { throw 'Browser focus failed.' }
 } else {
   Close-It $found.Handle
 }
