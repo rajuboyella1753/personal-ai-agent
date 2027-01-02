@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createMemory, phrases as memoryPhrases } from "../ai/memory.mjs";
 import { commands } from "./registry.js";
 
 const here = import.meta.dirname;
@@ -917,7 +918,7 @@ function createBrain(io) {
     if (named) io.show(`Ardham kaledu: "${text}"`, "error");
   }
 
-  return { handle, monitor, batteryReport };
+  return { handle, monitor, batteryReport, openFolder: open, folder: () => current && isFolder(current) ? current : process.cwd() };
 }
 
 // ---------- Listening ----------
@@ -950,6 +951,11 @@ const brain = createBrain({
   searchRoots: () => [...fileFolders, ..."DEFGHIJKLMNOPQRSTUVWXYZAB".split("").map((l) => `${l}:\\`).filter((d) => fs.existsSync(d))],
 });
 
+const memory = createMemory({
+  show, folder: brain.folder, openFolder: brain.openFolder,
+  run: name => brain.handle(name, true),
+});
+
 // The commands Vosk should recognise instantly
 const phrases = [
   ...Object.keys(commands).filter((n) => !needsName.includes(n) && !unspoken.includes(n)),
@@ -960,7 +966,7 @@ const phrases = [
   "maximize", "next tab", "previous tab", "new tab", "close tab", "copy", "paste", "select all",
   "send it", "close this", "close it", "scroll down", "scroll up", "battery health", "drive space",
   "open it in vs code", "open this folder in git bash", "open it in git bash", "open this folder in vs code",
-  ...timerPhrases,
+  ...timerPhrases, ...memoryPhrases,
   ..."abcdefghijklmnopqrstuvwxyz".split("").filter((l) => fs.existsSync(`${l.toUpperCase()}:\\`)).map((l) => `open ${l} drive`),
 ];
 const phraseFile = path.join(os.tmpdir(), "manoj-phrases.json");
@@ -992,6 +998,7 @@ let waitingUntil = 0;
 async function heard(sentence, named) {
   const text = clean(sentence);
   if (waitingFor && Date.now() < waitingUntil) {
+    memory.cancel();
     const command = waitingFor;
     waitingFor = null;
     if (text === "cancel") return show("Cancel ayyindi");
@@ -999,11 +1006,17 @@ async function heard(sentence, named) {
     return search(command, sentence.replace(/[.!?]+$/, ""));
   }
   if (searches[text] || dictation[text]) {
+    memory.cancel();
     waitingFor = text;
     waitingUntil = Date.now() + 15000;
     return show("Cheppandi...", "dictate");
   }
   if (text === "stop listening") return listener.kill();
+  if (pending && Date.now() - pendingAt >= 30000) pending = null;
+  if (pending || ruthAnswer) {
+    memory.cancel();
+    if (named && /^(remember|forget|learn routine|save routine|run routine)\b/.test(text)) return show("Manoj confirm or cancel first", "ask");
+  } else if (await memory.handle(text, named)) return;
   if (/^(confirm|yes confirm|cancel)$/.test(text)) {
     if (!named) return show('"Manoj confirm" ani cheppandi', "ask");
     const yes = text !== "cancel";
@@ -1013,6 +1026,7 @@ async function heard(sentence, named) {
     if (!waiting) return show("Confirm cheyyadaniki emi ledu", "error");
     return yes ? run(waiting) : show("Cancel ayyindi");
   }
+  memory.rememberApp(text);
   await brain.handle(sentence, named);
 }
 

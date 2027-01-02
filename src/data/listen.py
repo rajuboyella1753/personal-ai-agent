@@ -79,7 +79,7 @@ def spoken(phrase):
 WAKE = next((w for w in ("manoj", "man oj", "man age") if all(map(known, w.split()))), None)
 if not WAKE:
     sys.exit("The voice model cannot hear the name Manoj.")
-NAMES = [w for w in (WAKE, "oj") if all(map(known, w.split()))]
+NAMES = [WAKE]  # never wake on the suffix alone
 
 table = {}  # what you say -> command
 with open(os.environ["VOICE_PHRASE_FILE"], encoding="utf-8") as f:
@@ -87,15 +87,28 @@ with open(os.environ["VOICE_PHRASE_FILE"], encoding="utf-8") as f:
         phrase = spoken(command)
         if phrase and all(map(known, phrase.split())):
             table.setdefault(phrase, command)
+# Add only complete phrases, without guessing personal details.
+for phrase in ("what is my city", "what is my name", "recall my city", "recall my name",
+               "what is my favorite browser", "show my memory", "list my tasks",
+               "display my tasks", "show my task", "switch back to it"):
+    if all(map(known, phrase.split())):
+        table.setdefault(phrase, phrase)
 grammar = NAMES + list(table) + [f"{WAKE} {say}" for say in table] + ["[unk]"]
 
-AWAKE = 60           # seconds after the last command that "Manoj" is not needed
-awake_until = 0
-free_until = 0       # after a bare "Manoj": the next unknown sentence goes to Whisper
-dictate_until = 0    # waiting for the words to type / search
+AWAKE = 30  # idle timeout after each recognized command
+awake_until = dictate_until = 0
 whisper = None
-slow_jobs = queue.Queue(maxsize=1)   # one at a time, so nothing piles up
-WAKE_TEXT = re.compile(r"^\W*(?:(?:hey|hi|ok|okay)\W+)?(?:manoj|manoje|manooj|mano j|man oj|manage|manos|manuj|oj)\b\W*", re.I)
+slow_jobs = queue.Queue(maxsize=1)
+WAKE_TEXT = re.compile(r"^\W*(?:(?:hey|hi|ok|okay)\W+)?(?:manoj|manoje|manooj|mano j|man oj|manoch|manuj)\b\W*", re.I)
+# Only forward supported command families. Do not log private background text.
+INTENT = re.compile(
+    r"^(?:(?:please|can you|could you|okay|now)\W+)*(?:remember|recall|forget|learn|save|run|"
+    r"show|display|list|read|check|tell|what|who|when|where|how|why|open|start|launch|"
+    r"switch|change|go|move|copy|paste|cut|select|close|scroll|set|put|stop|cancel|"
+    r"connect|find|search|locate|look|git|push|google|youtube|take|write|add|type|"
+    r"maximize|minimize|send|submit|battery|drive|storage|disk|timer|number|tab|"
+    r"page|next|previous|new|memory|bring|tasks?|chrome|brave)\b", re.I)
+
 
 # ---------- Manoj icon ----------
 ICON = 80          # size in pixels; change to make it bigger or smaller
@@ -213,7 +226,7 @@ def tick():
         line += f"   {battery[0]}%{' +' if battery[1] else ''}"
     state = "SLEEP"
     if now < awake_until:
-        state = "AWAKE" if awake_until == float("inf") else f"AWAKE {int(awake_until - now)}s"
+        state = "AWAKE" if awake_until == float("inf") else f"AWAKE {int(awake_until - now + 0.999)}s"
         colour = "#15803d"
     if battery and battery[0] <= 20 and not battery[1]:
         colour = "#b91c1c"
@@ -264,9 +277,12 @@ def poll():
     global awake_until, dictate_until, timer_end
     while not messages.empty():
         state, text = messages.get()
-        if state == "awake":          # a command ran: count the 2 minutes again
-            if time.time() < awake_until:
-                awake_until = time.time() + AWAKE
+        if state == "awake":
+            # Only a matched command in voice.js sends this signal.
+            now = time.time()
+            if now < awake_until:
+                awake_until = now + AWAKE
+            continue
         elif state == "timer":
             timer_end = time.time() + int(text) if int(text) else 0
         elif state == "heard":
@@ -292,47 +308,57 @@ def send(kind, text):
     print(f"{kind}:{text}", flush=True)
 
 
+def display_command(text, note=""):
+    line = text + (" (" + note + ")" if note else "")
+    log("heard: " + line)
+    messages.put(("heard", "Vinnadi: " + line))
+
+
 def heard(audio_bytes, result):
-    global awake_until, free_until, dictate_until
+    global awake_until, dictate_until
     now = time.time()
     if now < dictate_until:
         dictate_until = 0
         return slow(audio_bytes, "words")
-    text = result.get("text", "")
-    named = any(text == n or text.startswith(n + " ") for n in NAMES)
-    if not named and now > awake_until:
+    tokens = result.get("text", "").split()
+    words = result.get("result", [])
+    n = len(WAKE.split())
+    named = tokens[:n] == WAKE.split()
+    if named:
+        if len(words) < n or min(w["conf"] for w in words[:n]) < 0.80:
+            return
+        if n > 1 and words[n-1]["start"] - words[0]["end"] > 0.35:
+            return
+    elif now >= awake_until:
         return
-    say = text
-    for name in NAMES:
-        if text == name or text.startswith(name + " "):
-            say = text[len(name):].strip()
-            break
+    say = " ".join(tokens[n:] if named else tokens)
     if named:
         awake_until = now + AWAKE
     if named and not say:
-        free_until = now + 10
-        messages.put(("heard", "Meeru: Manoj"))
-        return messages.put(("listen", "Cheppu Raju"))
+        display_command("Manoj")
+        return messages.put(("listen", "Ready for commands (30s)"))
     command = table.get(say)
-    if command == "rest" and named:
-        awake_until = free_until = 0
-        messages.put(("heard", "Meeru: Manoj rest"))
-        return messages.put(("done", 'Rest teesukuntunna. "Manoj" ani piliste vasta'))
     if command:
-        sure = result.get("result", [])
-        sure = sum(w["conf"] for w in sure) / max(1, len(sure))
-        if not named and sure < 0.8:
-            messages.put(("heard", f"Vinnadi: {command}?"))
-            messages.put(("error", "Spashtamga ledu, malli cheppandi"))
-            return log(f"heard: {say}   (ignored: not clear)")
-        free_until = 0
-        log(f"heard: {say}")
-        messages.put(("heard", f"Meeru: {command}"))
-        messages.put(("work", "Chesthunnanu..."))
-        return send("task" if named else "more", command)
-    if named or now < free_until:    # something not in the list: let Whisper write it out
-        free_until = 0
-        slow(audio_bytes, "task")
+        display_command(("Manoj " if named else "") + say)
+    if command == "rest":
+        awake_until = 0
+        return messages.put(("done", "Rest. Say Manoj to wake."))
+    if command in ("confirm", "cancel", "stop listening") and not named:
+        return messages.put(("ask", "Say Manoj " + command))
+    if command:
+        details = words[n:] if named else words
+        floor = 0.90 if command in ("confirm", "stop listening") else (0.75 if named else 0.90)
+        if details and min(w["conf"] for w in details) >= floor:
+            awake_until = now + AWAKE
+            messages.put(("work", "Chesthunnanu..."))
+            return send("task" if named else "more", command)
+        if not named or command in ("confirm", "cancel", "stop listening"):
+            return messages.put(("ask", "Not clear. Repeat Manoj " + command))
+    elif not named and not INTENT.match(say):
+        return  # ignore unrelated background conversation
+    elif not command:
+        display_command(("Manoj " if named else "") + say, "checking")
+    slow(audio_bytes, "named" if named else "reply")
 
 
 def slow(audio_bytes, kind):
@@ -340,7 +366,6 @@ def slow(audio_bytes, kind):
         return messages.put(("work", "Konchem aagandi, inka load avuthundi"))
     try:
         slow_jobs.put_nowait((audio_bytes, kind))
-        messages.put(("heard", ""))
         messages.put(("work", "Ardham chesukuntunna..."))
     except queue.Full:
         messages.put(("work", "Mundu pani avaneeyandi"))
@@ -364,18 +389,32 @@ def whisper_worker():
         audio_bytes, kind = slow_jobs.get()
         started = time.time()
         sound = np.frombuffer(audio_bytes, dtype="int16").astype("float32") / 32768
-        parts, _ = whisper.transcribe(sound, language="en", beam_size=1, temperature=0.0,
-                                      vad_filter=False, condition_on_previous_text=False)
-        text = " ".join(p.text.strip() for p in parts
-                        if p.no_speech_prob < 0.6 and p.compression_ratio < 2.0).strip()
-        log(f"heard: {text}   ({time.time() - started:.1f} s)")
-        if kind == "task":
-            text = WAKE_TEXT.sub("", text)
-        if text.strip(" .!?"):
-            messages.put(("heard", "Meeru: " + text))
-            send("task", text)
-        else:
-            messages.put(("error", "Vinapadaledu, malli cheppandi"))
+        try:
+            parts, _ = whisper.transcribe(
+                sound, language="en", beam_size=1, temperature=0.0,
+                vad_filter=True, vad_parameters=dict(min_silence_duration_ms=550, speech_pad_ms=250),
+                hotwords=None if kind == "words" else "Manoj, Bengaluru, Bangalore, Raju, Brave, VS Code",
+                condition_on_previous_text=False)
+            text = " ".join(p.text.strip() for p in parts
+                            if p.no_speech_prob < 0.55 and p.compression_ratio < 2.0
+                            and p.avg_logprob > -0.95).strip()
+            if kind == "reply" and time.time() >= awake_until:
+                messages.put(("done", "Session ended"))
+                continue
+            if kind == "named":
+                if not WAKE_TEXT.match(text):
+                    messages.put(("done", "Ready"))
+                    continue
+                text = WAKE_TEXT.sub("", text, count=1)
+            if not text.strip(" .!?") or (kind != "words" and not INTENT.match(text)):
+                messages.put(("done", "Ready"))
+                continue
+            log(f"Speech processed ({time.time() - started:.1f} s)")
+            display_command(("Manoj " if kind == "named" else "") + text)
+            send("task" if kind != "reply" else "more", text)
+        except Exception as error:
+            log(f"Speech recognition failed: {error}")
+            messages.put(("error", "Please repeat with Manoj"))
 
 
 RATE = 16000
@@ -409,9 +448,9 @@ with sd.RawInputStream(samplerate=RATE, blocksize=RATE // 10, dtype="int16", cha
     for job in (listen, whisper_worker, read_voice_js):
         threading.Thread(target=job, daemon=True).start()
     print("READY", flush=True)
-    awake_until = time.time() + AWAKE      # awake as soon as the laptop starts
+    awake_until = 0  # require the wake word from startup
     animate()
     tick()
     poll()
-    show("Ready. Cheppandi Raju", "listen")
+    show("Ready. Say Manoj + command", "listen")
     root.mainloop()
